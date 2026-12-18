@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::time::Duration;
 
-use mixkik_dsp::{AdaptiveResampler, DriftController, SmoothedGain, peak};
+use mixkik_dsp::{AdaptiveResampler, DriftController, SmoothedGain};
 use rtrb::Consumer;
 use wasapi::{Direction, SampleType, StreamMode, WaveFormat};
 
@@ -137,10 +137,13 @@ impl RenderWorker {
 
         for route in &mut self.routes {
             let input = &self.shared.inputs[route.input];
-            let send = input.sends[self.index].load(Relaxed) && !input.muted.load(Relaxed);
-            route
-                .gain
-                .set_target(if send { input.gain.load() } else { 0.0 });
+            // Une appli joue déjà directement dans le casque : ne pas la doubler.
+            let gain = if input.is_app && output.monitor {
+                0.0
+            } else {
+                input.send_gain(self.index)
+            };
+            route.gain.set_target(gain);
 
             let target = route.drift.target_frames();
             let mut available = route.consumer.slots() / 2;
@@ -219,7 +222,7 @@ impl RenderWorker {
                 frame[1] *= g;
             }
         }
-        output.peak.store_max(peak(out));
+        output.peak.measure(out, 1.0);
     }
 }
 

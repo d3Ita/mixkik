@@ -22,14 +22,18 @@
 #![cfg(windows)]
 
 mod capture;
+mod control;
 pub mod devices;
 mod engine;
 mod error;
 pub mod process;
 mod render;
 mod rt;
+pub mod sessions;
 pub mod shared;
 
 pub use engine::Engine;
 pub use error::EngineError;
-pub use shared::{AtomicF32, EngineShared, InputShared, OutputShared, Status};
+pub use shared::{
+    AtomicF32, EngineShared, InputShared, OutputShared, SendShared, Status, StereoPeak,
+};

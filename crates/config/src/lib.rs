@@ -15,7 +15,7 @@ pub use mixkik_dsp::{CompressorParams, Eq3Params, GateParams, LimiterParams, Mic
 use serde::{Deserialize, Serialize};
 
 /// Version du format de fichier.
-pub const CONFIG_VERSION: u32 = 1;
+pub const CONFIG_VERSION: u32 = 2;
 /// Nom du fichier de réglages.
 pub const FILE_NAME: &str = "config.toml";
 
@@ -99,8 +99,73 @@ pub struct Input {
     pub muted: bool,
     /// Passer cette entrée dans la chaîne d'effets micro.
     pub effects: bool,
-    /// Identifiants des sorties qui reçoivent cette entrée.
-    pub sends: Vec<String>,
+    /// Envois vers chaque sortie (un par sortie après validation).
+    #[serde(deserialize_with = "deserialize_sends")]
+    pub sends: Vec<Send>,
+}
+
+/// Envoi d'une entrée vers une sortie, avec son propre niveau.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Send {
+    /// Identifiant de la sortie.
+    pub output: String,
+    pub enabled: bool,
+    /// Niveau de l'envoi en dB, ajouté au fader de l'entrée.
+    pub gain_db: f32,
+}
+
+impl Default for Send {
+    fn default() -> Self {
+        Self {
+            output: String::new(),
+            enabled: false,
+            gain_db: 0.0,
+        }
+    }
+}
+
+impl Send {
+    /// Envoi actif à 0 dB.
+    #[must_use]
+    pub fn on(output: &str) -> Self {
+        Self {
+            output: output.into(),
+            enabled: true,
+            gain_db: 0.0,
+        }
+    }
+}
+
+/// Accepte l'ancien format (`sends = ["stream"]`) et le nouveau (tables).
+fn deserialize_sends<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<Send>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Repr {
+        Id(String),
+        Full(Send),
+    }
+    Ok(Vec::<Repr>::deserialize(d)?
+        .into_iter()
+        .map(|r| match r {
+            Repr::Id(id) => Send::on(&id),
+            Repr::Full(s) => s,
+        })
+        .collect())
+}
+
+impl Input {
+    /// Envoi vers la sortie `output_id`, s'il existe.
+    #[must_use]
+    pub fn send(&self, output_id: &str) -> Option<&Send> {
+        self.sends.iter().find(|s| s.output == output_id)
+    }
+
+    /// Vrai si le son vient d'applis (et non d'un périphérique).
+    #[must_use]
+    pub fn is_app(&self) -> bool {
+        matches!(self.source, Source::Apps { .. })
+    }
 }
 
 impl Default for Input {
@@ -127,6 +192,9 @@ pub struct Output {
     pub device: Option<String>,
     pub gain_db: f32,
     pub muted: bool,
+    /// Sortie d'écoute (le casque). Les applis y jouent directement : leur
+    /// niveau y est réglé par le volume Windows de l'appli, pas par un mixage.
+    pub monitor: bool,
 }
 
 impl Default for Output {
@@ -137,6 +205,7 @@ impl Default for Output {
             device: None,
             gain_db: 0.0,
             muted: false,
+            monitor: false,
         }
     }
 }
@@ -153,10 +222,10 @@ impl Default for Config {
             source: Source::Apps {
                 executables: exes.iter().map(|s| (*s).into()).collect(),
             },
-            sends: sends.iter().map(|s| (*s).into()).collect(),
+            sends: sends.iter().map(|s| Send::on(s)).collect(),
             ..Input::default()
         };
-        Self {
+        let mut config = Self {
             version: CONFIG_VERSION,
             general: General::default(),
             mic_effects: MicChainParams::default(),
@@ -167,24 +236,29 @@ impl Default for Config {
                         name: Some("fifine".into()),
                     },
                     effects: true,
-                    sends: vec![OUTPUT_STREAM.into()],
+                    sends: vec![Send::on(OUTPUT_STREAM)],
                     ..Input::default()
                 },
                 apps(
                     "Jeu",
                     &["cod.exe", "Warframe.x64.exe", "RocketLeague.exe"],
-                    &[OUTPUT_STREAM],
+                    &[OUTPUT_HEADPHONES, OUTPUT_STREAM],
                 ),
-                apps("Discord", &["Discord.exe"], &[OUTPUT_STREAM]),
+                apps(
+                    "Discord",
+                    &["Discord.exe"],
+                    &[OUTPUT_HEADPHONES, OUTPUT_STREAM],
+                ),
                 // Spotify n'est pas envoyé au stream par défaut : OBS le capte
                 // déjà seul sur la piste 1 (pas dans la VOD, à cause des DMCA).
-                apps("Spotify", &["Spotify.exe"], &[]),
+                apps("Spotify", &["Spotify.exe"], &[OUTPUT_HEADPHONES]),
             ],
             outputs: vec![
                 Output {
                     id: OUTPUT_HEADPHONES.into(),
                     name: "Casque".into(),
                     device: None,
+                    monitor: true,
                     ..Output::default()
                 },
                 Output {
@@ -194,7 +268,9 @@ impl Default for Config {
                     ..Output::default()
                 },
             ],
-        }
+        };
+        config.sanitize();
+        config
     }
 }
 
@@ -202,6 +278,9 @@ impl Config {
     /// Lit des réglages depuis du texte TOML, puis les valide.
     pub fn from_toml(text: &str) -> Result<Self, ConfigError> {
         let mut config: Config = toml::from_str(text)?;
+        if config.version < 2 {
+            config.migrate_v1();
+        }
         config.sanitize();
         Ok(config)
     }
@@ -209,6 +288,27 @@ impl Config {
     /// Écrit les réglages en TOML.
     pub fn to_toml(&self) -> Result<String, ConfigError> {
         Ok(toml::to_string_pretty(self)?)
+    }
+
+    /// Format 1 : pas de sortie d'écoute, et les applis jouaient toujours
+    /// dans le casque. On garde ce comportement.
+    fn migrate_v1(&mut self) {
+        if !self.outputs.iter().any(|o| o.monitor)
+            && let Some(o) = self.outputs.iter_mut().find(|o| o.id == OUTPUT_HEADPHONES)
+        {
+            o.monitor = true;
+        }
+        let monitor = self
+            .outputs
+            .iter()
+            .find(|o| o.monitor)
+            .map(|o| o.id.clone());
+        if let Some(monitor) = monitor {
+            for i in self.inputs.iter_mut().filter(|i| i.is_app()) {
+                i.sends.retain(|s| s.output != monitor);
+                i.sends.push(Send::on(&monitor));
+            }
+        }
     }
 
     /// Ramène toutes les valeurs dans des limites raisonnables et répare les
@@ -255,21 +355,38 @@ impl Config {
             seen.push(o.id.clone());
             new
         });
+        let mut has_monitor = false;
         for o in &mut self.outputs {
             o.gain_db = clamp(o.gain_db, -60.0, 12.0, 0.0);
+            // Une seule sortie d'écoute.
+            o.monitor &= !has_monitor;
+            has_monitor |= o.monitor;
         }
-        let ids: Vec<&str> = self.outputs.iter().map(|o| o.id.as_str()).collect();
+        // Un envoi par sortie, dans l'ordre des sorties.
         for i in &mut self.inputs {
             i.gain_db = clamp(i.gain_db, -60.0, 12.0, 0.0);
-            i.sends.retain(|s| ids.contains(&s.as_str()));
-            i.sends.dedup();
+            let old = std::mem::take(&mut i.sends);
+            i.sends = self
+                .outputs
+                .iter()
+                .map(|o| {
+                    let mut send = old
+                        .iter()
+                        .find(|s| s.output == o.id)
+                        .cloned()
+                        .unwrap_or_default();
+                    send.output.clone_from(&o.id);
+                    send.gain_db = clamp(send.gain_db, -60.0, 12.0, 0.0);
+                    send
+                })
+                .collect();
         }
     }
 
     /// Indique si l'entrée `input` est envoyée vers la sortie `output_id`.
     #[must_use]
     pub fn sends_to(input: &Input, output_id: &str) -> bool {
-        input.sends.iter().any(|s| s == output_id)
+        input.send(output_id).is_some_and(|s| s.enabled)
     }
 
     /// Chemin du fichier de réglages : `%APPDATA%\mixkik\config.toml`.
@@ -398,7 +515,88 @@ mod tests {
         assert_eq!(c.outputs.len(), 1, "identifiant en double supprimé");
         assert_eq!(c.outputs[0].gain_db, 12.0);
         assert_eq!(c.inputs[0].gain_db, -60.0);
-        assert_eq!(c.inputs[0].sends, vec!["a".to_string()]);
+        assert_eq!(c.inputs[0].sends, vec![Send::on("a")]);
+    }
+
+    #[test]
+    fn one_send_per_output_and_single_monitor() {
+        let text = r#"
+            [[outputs]]
+            id = "casque"
+            monitor = true
+
+            [[outputs]]
+            id = "stream"
+            monitor = true
+
+            [[inputs]]
+            name = "Jeu"
+            sends = [{ output = "stream", enabled = true, gain_db = -6.0 }]
+        "#;
+        let c = Config::from_toml(text).unwrap();
+        assert!(c.outputs[0].monitor);
+        assert!(!c.outputs[1].monitor, "une seule sortie d'écoute");
+        let sends = &c.inputs[0].sends;
+        assert_eq!(sends.len(), 2);
+        assert_eq!(sends[0].output, "casque");
+        assert!(!sends[0].enabled);
+        assert_eq!(sends[1].gain_db, -6.0);
+        assert!(Config::sends_to(&c.inputs[0], "stream"));
+    }
+
+    #[test]
+    fn sends_accept_tables_with_integer_levels() {
+        let text = r#"
+            version = 2
+            [[inputs]]
+            name = "Tone"
+            sends = [{ output = "casque", enabled = true, gain_db = -20 }, "stream"]
+            source = { type = "apps", executables = ["tone.exe"] }
+            [[outputs]]
+            id = "casque"
+            name = "Casque"
+            monitor = true
+            [[outputs]]
+            id = "stream"
+            name = "Stream"
+        "#;
+        let config = Config::from_toml(text).unwrap();
+        let input = &config.inputs[0];
+        assert_eq!(input.send("casque").unwrap().gain_db, -20.0);
+        assert!(input.send("stream").unwrap().enabled);
+    }
+
+    #[test]
+    fn migrates_version_1() {
+        let text = r#"
+            version = 1
+            [[outputs]]
+            id = "casque"
+            [[outputs]]
+            id = "stream"
+            [[inputs]]
+            name = "Discord"
+            sends = ["stream"]
+            source = { type = "apps", executables = ["Discord.exe"] }
+        "#;
+        let c = Config::from_toml(text).unwrap();
+        assert_eq!(c.version, CONFIG_VERSION);
+        assert!(c.outputs[0].monitor);
+        assert!(
+            Config::sends_to(&c.inputs[0], "casque"),
+            "l'appli reste audible"
+        );
+        assert!(Config::sends_to(&c.inputs[0], "stream"));
+    }
+
+    #[test]
+    fn apps_play_in_headphones_by_default() {
+        let c = Config::default();
+        let discord = c.inputs.iter().find(|i| i.name == "Discord").unwrap();
+        assert!(discord.is_app());
+        assert!(Config::sends_to(discord, OUTPUT_HEADPHONES));
+        assert!(Config::sends_to(discord, OUTPUT_STREAM));
+        assert_eq!(c.outputs.iter().filter(|o| o.monitor).count(), 1);
     }
 
     #[test]

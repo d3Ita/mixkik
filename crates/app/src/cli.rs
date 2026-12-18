@@ -122,6 +122,10 @@ fn status_text(status: Status) -> &'static str {
     }
 }
 
+fn max2([l, r]: [f32; 2]) -> f32 {
+    l.max(r)
+}
+
 fn level(peak: f32) -> String {
     let db = gain_to_db(peak);
     if db <= -90.0 {
@@ -159,7 +163,7 @@ pub fn headless(config_path: &std::path::Path, seconds: Option<u64>) -> anyhow::
                 "  entrée {:<10} {:<10} {}{effects}  [{}]",
                 i.name,
                 status_text(i.state.status()),
-                level(i.peak.take()),
+                level(max2(i.peak.take())),
                 i.state.detail()
             );
         }
@@ -168,7 +172,7 @@ pub fn headless(config_path: &std::path::Path, seconds: Option<u64>) -> anyhow::
                 "  sortie {:<10} {:<10} {}  coupures {}  [{}]",
                 o.name,
                 status_text(o.state.status()),
-                level(o.peak.take()),
+                level(max2(o.peak.take())),
                 o.underruns.load(std::sync::atomic::Ordering::Relaxed),
                 o.state.detail()
             );

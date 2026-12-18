@@ -45,3 +45,12 @@ pub fn refresh_if_enabled() {
         log::warn!("mise à jour du lancement automatique impossible : {e}");
     }
 }
+
+/// Vrai si mixkik est inscrit au lancement avec Windows (par l'appli ou par
+/// l'installateur).
+pub fn is_enabled() -> bool {
+    RegKey::predef(HKEY_CURRENT_USER)
+        .open_subkey_with_flags(RUN_KEY, KEY_READ)
+        .and_then(|key| key.get_value::<String, _>(VALUE_NAME))
+        .is_ok()
+}

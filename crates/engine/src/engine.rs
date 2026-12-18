@@ -11,8 +11,11 @@ use mixkik_dsp::{
 use rtrb::{Producer, RingBuffer};
 
 use crate::capture::CaptureWorker;
+use crate::control::ControlWorker;
 use crate::render::{RenderWorker, Route, fader_ms};
-use crate::shared::{AtomicF32, EngineShared, InputShared, OutputShared, StatusCell};
+use crate::shared::{
+    AtomicF32, EngineShared, InputShared, OutputShared, SendShared, StatusCell, StereoPeak,
+};
 
 /// Capacité de chaque file entrée → sortie, en secondes.
 const QUEUE_SECONDS: usize = 1;
@@ -48,14 +51,23 @@ impl Engine {
                     sends: config
                         .outputs
                         .iter()
-                        .map(|o| AtomicBool::new(Config::sends_to(i, &o.id)))
+                        .map(|o| {
+                            let send = i.send(&o.id);
+                            SendShared {
+                                enabled: AtomicBool::new(send.is_some_and(|s| s.enabled)),
+                                gain: AtomicF32::new(db_to_gain(send.map_or(0.0, |s| s.gain_db))),
+                            }
+                        })
                         .collect(),
-                    peak: AtomicF32::default(),
+                    peak: StereoPeak::default(),
                     state: StatusCell::default(),
                     overflows: AtomicU32::new(0),
                     gate_open: AtomicBool::new(false),
                     reduction_db: AtomicF32::default(),
                     has_effects: i.effects,
+                    is_app: i.is_app(),
+                    app_volume: AtomicF32::new(1.0),
+                    app_sessions: AtomicU32::new(0),
                 })
                 .collect(),
             outputs: config
@@ -66,8 +78,9 @@ impl Engine {
                     name: o.name.clone(),
                     gain: AtomicF32::new(db_to_gain(o.gain_db)),
                     muted: AtomicBool::new(o.muted),
-                    peak: AtomicF32::default(),
+                    peak: StereoPeak::default(),
                     state: StatusCell::default(),
+                    monitor: o.monitor,
                     underruns: AtomicU32::new(0),
                 })
                 .collect(),
@@ -83,10 +96,10 @@ impl Engine {
             for (o, output_routes) in routes.iter_mut().enumerate() {
                 let (producer, consumer) = RingBuffer::new(capacity);
                 producers.push(producer);
-                let initial = if shared.inputs[index].sends[o].load(Relaxed) && !input.muted {
-                    db_to_gain(input.gain_db)
-                } else {
+                let initial = if input.is_app() && shared.outputs[o].monitor {
                     0.0
+                } else {
+                    shared.inputs[index].send_gain(o)
                 };
                 output_routes.push(Route {
                     input: index,
@@ -109,6 +122,7 @@ impl Engine {
                 stop: Arc::clone(&stop),
                 producers,
                 effects,
+                compensation: SmoothedGain::new(1.0, sr, fader_ms()),
             });
         }
 
@@ -138,6 +152,12 @@ impl Engine {
             let name = format!("mixkik entrée {}", shared.inputs[worker.index].name);
             threads.push(spawn(name, move || worker.run()));
         }
+        let control = ControlWorker {
+            shared: Arc::clone(&shared),
+            stop: Arc::clone(&stop),
+            sources: config.inputs.iter().map(|i| i.source.clone()).collect(),
+        };
+        threads.push(spawn("mixkik contrôle".into(), move || control.run()));
 
         Self {
             shared,
@@ -181,7 +201,18 @@ impl Engine {
             .get(input)
             .and_then(|i| i.sends.get(output))
         {
-            s.store(enabled, Relaxed);
+            s.enabled.store(enabled, Relaxed);
+        }
+    }
+
+    pub fn set_send_gain_db(&self, input: usize, output: usize, db: f32) {
+        if let Some(s) = self
+            .shared
+            .inputs
+            .get(input)
+            .and_then(|i| i.sends.get(output))
+        {
+            s.gain.store(db_to_gain(db));
         }
     }
 

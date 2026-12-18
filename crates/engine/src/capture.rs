@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
 use mixkik_config::Source;
-use mixkik_dsp::{MicChain, MicChainParams, peak};
+use mixkik_dsp::{MicChain, MicChainParams, SmoothedGain};
 use rtrb::{Consumer, Producer};
 use wasapi::{AudioClient, Direction, SampleType, StreamMode, WaveFormat};
 
@@ -31,7 +31,12 @@ pub(crate) struct CaptureWorker {
     pub producers: Vec<Producer<f32>>,
     /// Chaîne d'effets et file de réglages, pour l'entrée micro.
     pub effects: Option<(MicChain, Consumer<MicChainParams>)>,
+    /// Compensation du volume Windows de l'appli (voir `InputShared::app_volume`).
+    pub compensation: SmoothedGain,
 }
+
+/// Volume Windows minimal pris en compte : en dessous, on ne compense plus.
+const MIN_APP_VOLUME: f32 = 1e-4;
 
 impl CaptureWorker {
     pub fn run(mut self) {
@@ -135,6 +140,24 @@ impl CaptureWorker {
     fn process_block(&mut self, stereo: &mut [f32], mono: &mut [f32]) {
         let input = &self.shared.inputs[self.index];
 
+        if input.is_app {
+            // L'appli a été baissée dans le casque : on remonte d'autant ce qu'on capte.
+            self.compensation
+                .set_target(1.0 / input.app_volume.load().max(MIN_APP_VOLUME));
+            if self.compensation.is_settled() {
+                let g = self.compensation.current();
+                if g != 1.0 {
+                    stereo.iter_mut().for_each(|x| *x *= g);
+                }
+            } else {
+                for frame in stereo.as_chunks_mut::<2>().0 {
+                    let g = self.compensation.next_gain();
+                    frame[0] *= g;
+                    frame[1] *= g;
+                }
+            }
+        }
+
         if let Some((chain, params)) = &mut self.effects {
             while let Ok(p) = params.pop() {
                 chain.set_params(&p);
@@ -155,7 +178,7 @@ impl CaptureWorker {
         } else {
             input.gain.load()
         };
-        input.peak.store_max(peak(stereo) * fader);
+        input.peak.measure(stereo, fader);
 
         for producer in &mut self.producers {
             // On n'écrit que des trames entières (paires gauche/droite).

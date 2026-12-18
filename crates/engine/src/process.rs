@@ -69,6 +69,24 @@ pub fn find_app_root(processes: &[ProcessEntry], executables: &[String]) -> Opti
     })
 }
 
+/// Le processus `root` et tous ses descendants.
+#[must_use]
+pub fn process_tree(processes: &[ProcessEntry], root: u32) -> Vec<u32> {
+    let mut tree = vec![root];
+    let mut i = 0;
+    while i < tree.len() {
+        let parent = tree[i];
+        for p in processes {
+            // `pid != parent` : certains processus système se déclarent leur propre parent.
+            if p.parent_pid == parent && p.pid != parent && !tree.contains(&p.pid) {
+                tree.push(p.pid);
+            }
+        }
+        i += 1;
+    }
+    tree
+}
+
 /// Vrai si le processus `pid` tourne toujours.
 #[must_use]
 pub fn is_alive(pid: u32) -> bool {
@@ -114,6 +132,21 @@ mod tests {
         let exes = vec!["cod.exe".into(), "RocketLeague.exe".into()];
         assert_eq!(find_app_root(&procs, &exes).unwrap().pid, 6);
         assert!(find_app_root(&procs, &["Discord.exe".into()]).is_none());
+    }
+
+    #[test]
+    fn collects_whole_tree() {
+        let procs = vec![
+            p(10, 1, "Discord.exe"),
+            p(11, 10, "Discord.exe"),
+            p(12, 11, "Discord.exe"),
+            p(13, 1, "autre.exe"),
+            p(14, 14, "boucle.exe"),
+        ];
+        let mut tree = process_tree(&procs, 10);
+        tree.sort_unstable();
+        assert_eq!(tree, vec![10, 11, 12]);
+        assert_eq!(process_tree(&procs, 14), vec![14]);
     }
 
     #[test]

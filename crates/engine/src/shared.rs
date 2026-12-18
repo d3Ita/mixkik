@@ -82,6 +82,37 @@ impl StatusCell {
     }
 }
 
+/// Crêtes gauche et droite depuis la dernière lecture par l'interface.
+#[derive(Debug, Default)]
+pub struct StereoPeak([AtomicF32; 2]);
+
+impl StereoPeak {
+    /// Mesure un bloc stéréo entrelacé, multiplié par `gain`.
+    #[inline]
+    pub fn measure(&self, interleaved: &[f32], gain: f32) {
+        let (mut l, mut r) = (0.0f32, 0.0f32);
+        for [a, b] in interleaved.as_chunks::<2>().0 {
+            l = l.max(a.abs());
+            r = r.max(b.abs());
+        }
+        self.0[0].store_max(l * gain);
+        self.0[1].store_max(r * gain);
+    }
+
+    /// Lit et remet à zéro.
+    pub fn take(&self) -> [f32; 2] {
+        [self.0[0].take(), self.0[1].take()]
+    }
+}
+
+/// Envoi d'une entrée vers une sortie.
+#[derive(Debug)]
+pub struct SendShared {
+    pub enabled: AtomicBool,
+    /// Gain linéaire de l'envoi.
+    pub gain: AtomicF32,
+}
+
 /// Une entrée du mixeur.
 #[derive(Debug)]
 pub struct InputShared {
@@ -89,10 +120,10 @@ pub struct InputShared {
     /// Gain linéaire du fader.
     pub gain: AtomicF32,
     pub muted: AtomicBool,
-    /// `sends[o]` : cette entrée part-elle vers la sortie `o` ?
-    pub sends: Box<[AtomicBool]>,
-    /// Crête depuis la dernière lecture par l'interface (après fader).
-    pub peak: AtomicF32,
+    /// `sends[o]` : envoi vers la sortie `o`.
+    pub sends: Box<[SendShared]>,
+    /// Crêtes depuis la dernière lecture par l'interface (après fader).
+    pub peak: StereoPeak,
     pub state: StatusCell,
     /// Nombre de blocs perdus parce qu'une sortie ne suivait pas.
     pub overflows: AtomicU32,
@@ -101,6 +132,28 @@ pub struct InputShared {
     /// Pour l'entrée micro : réduction de gain du compresseur (dB).
     pub reduction_db: AtomicF32,
     pub has_effects: bool,
+    /// Entrée qui capte des applis (et non un périphérique).
+    pub is_app: bool,
+    /// Pour une appli : volume Windows actuellement appliqué (0 → 1). La
+    /// capture est multipliée par son inverse pour que le stream n'en
+    /// dépende pas.
+    pub app_volume: AtomicF32,
+    /// Pour une appli : nombre de sessions audio Windows pilotées.
+    pub app_sessions: AtomicU32,
+}
+
+impl InputShared {
+    /// Gain effectif de l'envoi vers la sortie `output` (0 = coupé).
+    #[inline]
+    #[must_use]
+    pub fn send_gain(&self, output: usize) -> f32 {
+        let send = &self.sends[output];
+        if self.muted.load(Relaxed) || !send.enabled.load(Relaxed) {
+            0.0
+        } else {
+            self.gain.load() * send.gain.load()
+        }
+    }
 }
 
 /// Une sortie du mixeur.
@@ -110,8 +163,10 @@ pub struct OutputShared {
     pub name: String,
     pub gain: AtomicF32,
     pub muted: AtomicBool,
-    pub peak: AtomicF32,
+    pub peak: StereoPeak,
     pub state: StatusCell,
+    /// Sortie d'écoute (casque) : les applis y jouent directement.
+    pub monitor: bool,
     /// Nombre de fois où une entrée n'a pas fourni assez de son à temps.
     pub underruns: AtomicU32,
 }

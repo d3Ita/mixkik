@@ -1,4 +1,4 @@
-//! Interface : faders, vumètres, effets micro et réglages.
+//! Interface : table de mixage, effets micro et réglages.
 
 use std::ops::RangeInclusive;
 use std::path::PathBuf;
@@ -6,18 +6,24 @@ use std::sync::atomic::Ordering::Relaxed;
 use std::time::{Duration, Instant};
 
 use eframe::egui::{
-    self, Align, Color32, ComboBox, Layout, RichText, Sense, Slider, Stroke, Vec2, ViewportCommand,
+    self, Align, Color32, ComboBox, CornerRadius, Layout, RichText, Sense, Slider, Stroke, Vec2,
+    ViewportCommand,
 };
-use mixkik_config::{Config, Input, MicChainParams, Output, Source};
+use mixkik_config::{Config, Input, MicChainParams, Output, Send, Source};
 use mixkik_dsp::{Eq3, Eq3Params};
 use mixkik_engine::devices::{DeviceDirection, list_audio_apps, list_devices};
 use mixkik_engine::{Engine, EngineShared, Status};
 
-use crate::meter::{FLOOR_DB, MeterState, fraction};
+use crate::meter::MeterState;
+use crate::theme;
 use crate::tray::{Tray, TrayMsg};
+use crate::widgets::{self, taper};
 
-const STRIP_WIDTH: f32 = 112.0;
-const FADER_HEIGHT: f32 = 210.0;
+const STRIP_WIDTH: f32 = 134.0;
+/// Hauteur des faders : suit la taille de la fenêtre, dans ces limites.
+const FADER_HEIGHT: RangeInclusive<f32> = 150.0..=460.0;
+/// Place prise par le reste d'une tranche (nom, statut, boutons, envois).
+const STRIP_CHROME: f32 = 245.0;
 /// Délai entre la dernière modification et l'écriture du fichier de réglages.
 const SAVE_DELAY: Duration = Duration::from_secs(1);
 /// Rafraîchissement des vumètres (30 images/s : fluide et peu gourmand).
@@ -29,7 +35,9 @@ pub fn run(config_path: PathBuf, minimized: bool) -> anyhow::Result<()> {
         log::warn!("mixkik est déjà lancé");
         return Ok(());
     }
-    let config = Config::load_or_default(&config_path);
+    let mut config = Config::load_or_default(&config_path);
+    // Le registre fait foi : l'installateur peut avoir coché la case.
+    config.general.start_with_windows = crate::autostart::is_enabled();
     if config.general.start_with_windows {
         crate::autostart::refresh_if_enabled();
     }
@@ -37,8 +45,8 @@ pub fn run(config_path: PathBuf, minimized: bool) -> anyhow::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("mixkik")
-            .with_inner_size([920.0, 560.0])
-            .with_min_inner_size([480.0, 420.0])
+            .with_inner_size([980.0, 640.0])
+            .with_min_inner_size([520.0, 460.0])
             .with_icon(egui::IconData {
                 rgba: crate::icon::rgba(64),
                 width: 64,
@@ -148,20 +156,24 @@ impl DeviceLists {
     }
 }
 
+type Meters = [MeterState; 2];
+
 struct MixkikApp {
     config: Config,
     config_path: PathBuf,
     engine: Option<Engine>,
-    input_meters: Vec<MeterState>,
-    output_meters: Vec<MeterState>,
+    input_meters: Vec<Meters>,
+    output_meters: Vec<Meters>,
     dirty_since: Option<Instant>,
     view: View,
     draft: Option<Draft>,
     devices: Option<DeviceLists>,
     tray: Option<Tray>,
+    logo: egui::TextureHandle,
     visible: bool,
     quitting: bool,
     notice: Option<String>,
+    fader_height: f32,
 }
 
 impl MixkikApp {
@@ -171,7 +183,7 @@ impl MixkikApp {
         config_path: PathBuf,
         hidden: bool,
     ) -> Self {
-        cc.egui_ctx.set_theme(egui::Theme::Dark);
+        theme::apply(&cc.egui_ctx);
         let tray = match crate::tray::create(&cc.egui_ctx) {
             Ok(t) => Some(t),
             Err(e) => {
@@ -179,6 +191,11 @@ impl MixkikApp {
                 None
             }
         };
+        let logo = cc.egui_ctx.load_texture(
+            "logo",
+            egui::ColorImage::from_rgba_unmultiplied([64, 64], &crate::icon::rgba(64)),
+            egui::TextureOptions::LINEAR,
+        );
         let mut app = Self {
             engine: None,
             input_meters: Vec::new(),
@@ -190,9 +207,11 @@ impl MixkikApp {
             draft: None,
             devices: None,
             tray,
+            logo,
             visible: !hidden,
             quitting: false,
             notice: None,
+            fader_height: *FADER_HEIGHT.start(),
         };
         app.restart_engine();
         app
@@ -203,8 +222,8 @@ impl MixkikApp {
             engine.stop();
         }
         self.engine = Some(Engine::start(&self.config));
-        self.input_meters = vec![MeterState::default(); self.config.inputs.len()];
-        self.output_meters = vec![MeterState::default(); self.config.outputs.len()];
+        self.input_meters = vec![Meters::default(); self.config.inputs.len()];
+        self.output_meters = vec![Meters::default(); self.config.outputs.len()];
     }
 
     fn mark_dirty(&mut self) {
@@ -231,11 +250,58 @@ impl MixkikApp {
         let shared = engine.shared();
         let now = Instant::now();
         for (m, i) in self.input_meters.iter_mut().zip(shared.inputs.iter()) {
-            m.update(i.peak.take(), now);
+            let [l, r] = i.peak.take();
+            m[0].update(l, now);
+            m[1].update(r, now);
         }
         for (m, o) in self.output_meters.iter_mut().zip(shared.outputs.iter()) {
-            m.update(o.peak.take(), now);
+            let [l, r] = o.peak.take();
+            m[0].update(l, now);
+            m[1].update(r, now);
         }
+    }
+
+    // ------------------------------------------------------------ En-tête
+
+    fn header(&mut self, ui: &mut egui::Ui) {
+        let shared = self.engine.as_ref().map(|e| e.shared().clone());
+        ui.horizontal(|ui| {
+            ui.add(egui::Image::new((self.logo.id(), Vec2::splat(26.0))));
+            ui.label(RichText::new("mixkik").strong().size(20.0));
+            ui.add_space(14.0);
+            let before = self.view;
+            for (view, label) in [
+                (View::Mixer, "Mixeur"),
+                (View::Effects, "Effets micro"),
+                (View::Settings, "Réglages"),
+            ] {
+                if widgets::pill(ui, label, self.view == view, theme::BLUE, 96.0).clicked() {
+                    self.view = view;
+                }
+            }
+            if before != self.view && self.view == View::Settings {
+                self.draft = None;
+                self.devices = None;
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui
+                    .button("Cacher")
+                    .on_hover_text("Le mixeur continue de tourner dans la zone de notification")
+                    .clicked()
+                {
+                    ui.ctx().send_viewport_cmd(ViewportCommand::Close);
+                }
+                if let Some(shared) = &shared {
+                    for o in shared.outputs.iter().rev() {
+                        let (color, _) = status_style(o.state.status());
+                        ui.label(RichText::new(&o.name).small().color(theme::TEXT_DIM))
+                            .on_hover_text(o.state.detail());
+                        widgets::led(ui, color);
+                        ui.add_space(6.0);
+                    }
+                }
+            });
+        });
     }
 
     // ---------------------------------------------------------------- Mixeur
@@ -244,102 +310,191 @@ impl MixkikApp {
         let Some(shared) = self.engine.as_ref().map(|e| e.shared().clone()) else {
             return;
         };
-        egui::ScrollArea::horizontal().show(ui, |ui| {
+        let mut open_effects = false;
+        let sends = self.config.outputs.len() as f32 * 26.0;
+        self.fader_height = (ui.available_height() - STRIP_CHROME - sends)
+            .clamp(*FADER_HEIGHT.start(), *FADER_HEIGHT.end());
+        egui::ScrollArea::both().show(ui, |ui| {
             ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
                 for index in 0..self.config.inputs.len() {
-                    self.input_strip(ui, &shared, index);
+                    open_effects |= self.input_strip(ui, &shared, index);
                 }
-                ui.separator();
+                ui.add_space(4.0);
+                let (rect, _) = ui.allocate_exact_size(
+                    egui::vec2(2.0, self.fader_height + 200.0),
+                    Sense::hover(),
+                );
+                ui.painter().rect_filled(rect, 1.0, theme::STRIP_BORDER);
+                ui.add_space(4.0);
                 for index in 0..self.config.outputs.len() {
                     self.output_strip(ui, &shared, index);
                 }
             });
         });
+        if open_effects {
+            self.view = View::Effects;
+        }
     }
 
-    fn input_strip(&mut self, ui: &mut egui::Ui, shared: &EngineShared, index: usize) {
-        let outputs: Vec<(String, String)> = self
+    /// Dessine une tranche d'entrée. Renvoie vrai si on a cliqué sur « FX ».
+    fn input_strip(&mut self, ui: &mut egui::Ui, shared: &EngineShared, index: usize) -> bool {
+        let accent = theme::input_accent(index);
+        let outputs: Vec<(String, String, bool)> = self
             .config
             .outputs
             .iter()
-            .map(|o| (o.id.clone(), o.name.clone()))
+            .map(|o| (o.id.clone(), o.name.clone(), o.monitor))
             .collect();
         let live = &shared.inputs[index];
-        let meter = self.input_meters[index].clone();
+        let meters = self.input_meters[index].clone();
+        let height = self.fader_height;
         let engine = &self.engine;
         let input = &mut self.config.inputs[index];
+        let is_app = input.is_app();
         let mut changed = false;
-        strip_frame(ui, |ui| {
-            strip_header(ui, &input.name, live.state.status(), &live.state.detail());
-            let (gain, mute) = fader(ui, &meter, &mut input.gain_db, &mut input.muted);
-            if gain {
-                with_engine(engine, |e| e.set_input_gain_db(index, input.gain_db));
-            }
-            if mute {
-                with_engine(engine, |e| e.set_input_muted(index, input.muted));
-            }
-            changed |= gain || mute;
+        let mut open_effects = false;
 
-            ui.label(RichText::new("Envoyer vers").small().weak());
-            for (o, (id, name)) in outputs.iter().enumerate() {
-                let on = Config::sends_to(input, id);
-                let button = egui::Button::selectable(on, name.as_str());
-                if ui.add_sized([STRIP_WIDTH - 24.0, 20.0], button).clicked() {
-                    if on {
-                        input.sends.retain(|s| s != id);
-                    } else {
-                        input.sends.push(id.clone());
-                    }
-                    with_engine(engine, |e| e.set_send(index, o, !on));
+        widgets::strip_frame(ui, STRIP_WIDTH, |ui| {
+            widgets::color_band(ui, accent);
+            ui.label(RichText::new(&input.name).strong().size(15.0));
+            let kind = if input.effects {
+                "MICRO"
+            } else if is_app {
+                "APPLI"
+            } else {
+                "ENTRÉE"
+            };
+            ui.label(RichText::new(kind).small().color(theme::TEXT_FAINT));
+            status_line(ui, live.state.status(), &live.state.detail());
+
+            fader_block(ui, &meters, input.muted, height, |ui| {
+                let r = widgets::fader(ui, &mut input.gain_db, height, accent, taper::MAX_DB);
+                if r.changed() {
+                    with_engine(engine, |e| e.set_input_gain_db(index, input.gain_db));
                     changed = true;
                 }
-            }
+            });
+            ui.label(
+                RichText::new(widgets::db_text(input.gain_db))
+                    .monospace()
+                    .color(theme::TEXT_DIM),
+            );
+
+            let inner = ui.available_width();
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                let mute_width = if input.effects {
+                    (inner - 4.0) / 2.0
+                } else {
+                    inner
+                };
+                if widgets::pill(ui, "MUET", input.muted, theme::RED, mute_width).clicked() {
+                    input.muted = !input.muted;
+                    with_engine(engine, |e| e.set_input_muted(index, input.muted));
+                    changed = true;
+                }
+                if input.effects
+                    && widgets::pill(ui, "EFFETS", false, accent, mute_width)
+                        .on_hover_text("Régler gate, égaliseur, compresseur, limiteur")
+                        .clicked()
+                {
+                    open_effects = true;
+                }
+            });
+
             if live.has_effects {
-                ui.add_space(4.0);
-                let open = live.gate_open.load(Relaxed);
                 ui.horizontal(|ui| {
-                    let color = if open {
-                        Color32::from_rgb(46, 204, 113)
-                    } else {
-                        Color32::from_gray(70)
-                    };
-                    led(ui, color);
-                    ui.label(RichText::new("gate").small());
-                });
-                ui.label(
-                    RichText::new(format!("compr. {:.1} dB", live.reduction_db.load()))
-                        .small()
-                        .weak(),
-                );
+                    let open = live.gate_open.load(Relaxed);
+                    widgets::led(
+                        ui,
+                        if open {
+                            theme::GREEN
+                        } else {
+                            theme::TEXT_FAINT
+                        },
+                    );
+                    ui.label(RichText::new("gate").small().color(theme::TEXT_DIM));
+                    let reduction = live.reduction_db.load();
+                    widgets::reduction_bar(ui, reduction, ui.available_width());
+                })
+                .response
+                .on_hover_text("Voyant : le gate laisse passer ta voix. Barre : compression.");
+            }
+
+            ui.add_space(4.0);
+            ui.label(RichText::new("ENVOIS").small().color(theme::TEXT_FAINT));
+            for (o, (id, name, monitor)) in outputs.iter().enumerate() {
+                let Some(send) = input.sends.iter_mut().find(|s| s.output == *id) else {
+                    continue;
+                };
+                let max_db = if is_app && *monitor {
+                    0.0
+                } else {
+                    taper::MAX_DB
+                };
+                changed |= send_row(ui, engine, index, o, send, name, accent, max_db);
+            }
+            if is_app && live.state.status() == Status::Running {
+                let n = live.app_sessions.load(Relaxed);
+                if n == 0 {
+                    ui.label(
+                        RichText::new("pas encore de son")
+                            .small()
+                            .color(theme::TEXT_FAINT),
+                    );
+                }
             }
         });
         if changed {
             self.mark_dirty();
         }
+        open_effects
     }
 
     fn output_strip(&mut self, ui: &mut egui::Ui, shared: &EngineShared, index: usize) {
         let live = &shared.outputs[index];
-        let meter = self.output_meters[index].clone();
+        let meters = self.output_meters[index].clone();
+        let height = self.fader_height;
         let engine = &self.engine;
         let output = &mut self.config.outputs[index];
+        let accent = theme::output_accent(output.monitor);
         let mut changed = false;
-        strip_frame(ui, |ui| {
-            strip_header(ui, &output.name, live.state.status(), &live.state.detail());
-            let (gain, mute) = fader(ui, &meter, &mut output.gain_db, &mut output.muted);
-            if gain {
-                with_engine(engine, |e| e.set_output_gain_db(index, output.gain_db));
-            }
-            if mute {
+        widgets::strip_frame(ui, STRIP_WIDTH, |ui| {
+            widgets::color_band(ui, accent);
+            ui.label(RichText::new(&output.name).strong().size(15.0));
+            let kind = if output.monitor { "ÉCOUTE" } else { "SORTIE" };
+            ui.label(RichText::new(kind).small().color(theme::TEXT_FAINT));
+            status_line(ui, live.state.status(), &live.state.detail());
+            fader_block(ui, &meters, output.muted, height, |ui| {
+                let r = widgets::fader(ui, &mut output.gain_db, height, accent, taper::MAX_DB);
+                let r = if output.monitor {
+                    r.on_hover_text("Règle tout ce que tu entends : micro et applis")
+                } else {
+                    r
+                };
+                if r.changed() {
+                    with_engine(engine, |e| e.set_output_gain_db(index, output.gain_db));
+                    changed = true;
+                }
+            });
+            ui.label(
+                RichText::new(widgets::db_text(output.gain_db))
+                    .monospace()
+                    .color(theme::TEXT_DIM),
+            );
+            let width = ui.available_width();
+            if widgets::pill(ui, "MUET", output.muted, theme::RED, width).clicked() {
+                output.muted = !output.muted;
                 with_engine(engine, |e| e.set_output_muted(index, output.muted));
+                changed = true;
             }
-            changed |= gain || mute;
             let underruns = live.underruns.load(Relaxed);
             if underruns > 0 {
                 ui.label(
                     RichText::new(format!("{underruns} reprises"))
                         .small()
-                        .weak(),
+                        .color(theme::TEXT_FAINT),
                 )
                 .on_hover_text(
                     "Nombre de fois où une entrée a manqué de son (appli en pause, \
@@ -358,14 +513,36 @@ impl MixkikApp {
     fn effects_view(&mut self, ui: &mut egui::Ui) {
         let mut changed = false;
         let sample_rate = self.config.general.sample_rate;
+        let mic = self
+            .engine
+            .as_ref()
+            .and_then(|e| e.shared().inputs.iter().find(|i| i.has_effects))
+            .map(|i| (i.gate_open.load(Relaxed), i.reduction_db.load()));
         let fx = &mut self.config.mic_effects;
         egui::ScrollArea::vertical().show(ui, |ui| {
+            if let Some((open, reduction)) = mic {
+                ui.horizontal(|ui| {
+                    widgets::led(
+                        ui,
+                        if open {
+                            theme::GREEN
+                        } else {
+                            theme::TEXT_FAINT
+                        },
+                    );
+                    ui.label(if open { "Gate ouvert" } else { "Gate fermé" });
+                    ui.add_space(16.0);
+                    ui.label(format!("Compression {reduction:.1} dB"));
+                    widgets::reduction_bar(ui, reduction, 160.0);
+                });
+                ui.add_space(6.0);
+            }
             ui.columns(2, |cols| {
                 let ui = &mut cols[0];
-                section(ui, "Gain d'entrée", None, |ui| {
+                card(ui, "Gain d'entrée", None, |ui| {
                     changed |= param(ui, "Gain", &mut fx.input_gain_db, -24.0..=24.0, " dB");
                 });
-                section(ui, "Noise gate", Some(&mut fx.gate_enabled), |ui| {
+                card(ui, "Noise gate", Some(&mut fx.gate_enabled), |ui| {
                     let g = &mut fx.gate;
                     changed |= param(ui, "Seuil", &mut g.threshold_db, -90.0..=0.0, " dB");
                     changed |= param(ui, "Atténuation", &mut g.range_db, -100.0..=0.0, " dB");
@@ -373,14 +550,14 @@ impl MixkikApp {
                     changed |= param(ui, "Maintien", &mut g.hold_ms, 0.0..=1_000.0, " ms");
                     changed |= param(ui, "Relâchement", &mut g.release_ms, 5.0..=1_000.0, " ms");
                 });
-                section(ui, "Limiteur", Some(&mut fx.limiter_enabled), |ui| {
+                card(ui, "Limiteur", Some(&mut fx.limiter_enabled), |ui| {
                     let l = &mut fx.limiter;
                     changed |= param(ui, "Plafond", &mut l.ceiling_db, -20.0..=0.0, " dB");
                     changed |= param(ui, "Relâchement", &mut l.release_ms, 5.0..=500.0, " ms");
                 });
 
                 let ui = &mut cols[1];
-                section(ui, "Égaliseur", Some(&mut fx.eq_enabled), |ui| {
+                card(ui, "Égaliseur", Some(&mut fx.eq_enabled), |ui| {
                     let e = &mut fx.eq;
                     changed |= param(ui, "Graves", &mut e.low_gain_db, -15.0..=15.0, " dB");
                     changed |= param_log(ui, "  fréquence", &mut e.low_freq, 20.0..=500.0, " Hz");
@@ -396,9 +573,9 @@ impl MixkikApp {
                         2_000.0..=20_000.0,
                         " Hz",
                     );
+                    eq_curve(ui, e, sample_rate);
                 });
-                eq_curve(ui, &fx.eq, sample_rate);
-                section(ui, "Compresseur", Some(&mut fx.compressor_enabled), |ui| {
+                card(ui, "Compresseur", Some(&mut fx.compressor_enabled), |ui| {
                     let c = &mut fx.compressor;
                     changed |= param(ui, "Seuil", &mut c.threshold_db, -60.0..=0.0, " dB");
                     changed |= param(ui, "Taux", &mut c.ratio, 1.0..=20.0, ":1");
@@ -436,39 +613,42 @@ impl MixkikApp {
         egui::ScrollArea::vertical().show(ui, |ui| {
             if let Some(err) = &devices.error {
                 ui.colored_label(
-                    Color32::LIGHT_RED,
+                    theme::RED,
                     format!("Liste des périphériques indisponible : {err}"),
                 );
             }
-            ui.heading("Entrées");
-            inputs_editor(ui, draft, devices);
-
-            ui.add_space(8.0);
-            ui.heading("Sorties");
-            outputs_editor(ui, &mut draft.config.outputs, devices);
-
-            ui.add_space(8.0);
-            ui.heading("Général");
-            let g = &mut draft.config.general;
-            ui.checkbox(&mut g.start_with_windows, "Lancer mixkik avec Windows");
-            ui.checkbox(
-                &mut g.start_minimized,
-                "Démarrer caché dans la zone de notification",
-            );
-            ui.add(Slider::new(&mut g.buffer_ms, 5..=100).text("réserve (ms)"))
-                .on_hover_text(
-                    "Latence ajoutée entre une entrée et une sortie. 20 ms convient presque \
-                     toujours ; monte si tu entends des craquements.",
+            card(ui, "Entrées", None, |ui| {
+                inputs_editor(ui, draft, devices);
+            });
+            card(ui, "Sorties", None, |ui| {
+                outputs_editor(ui, &mut draft.config.outputs, devices);
+            });
+            card(ui, "Général", None, |ui| {
+                let g = &mut draft.config.general;
+                ui.checkbox(&mut g.start_with_windows, "Lancer mixkik avec Windows");
+                ui.end_row();
+                ui.checkbox(
+                    &mut g.start_minimized,
+                    "Démarrer caché dans la zone de notification",
                 );
-            ui.label(
-                RichText::new(format!("Fichier de réglages : {config_path}"))
-                    .small()
-                    .weak(),
-            );
+                ui.end_row();
+                ui.add(Slider::new(&mut g.buffer_ms, 5..=100).text("réserve (ms)"))
+                    .on_hover_text(
+                        "Latence ajoutée entre une entrée et une sortie. 20 ms convient \
+                         presque toujours ; monte si tu entends des craquements.",
+                    );
+                ui.end_row();
+                ui.label(
+                    RichText::new(format!("Fichier de réglages : {config_path}"))
+                        .small()
+                        .color(theme::TEXT_FAINT),
+                );
+                ui.end_row();
+            });
 
-            ui.add_space(12.0);
+            ui.add_space(8.0);
             ui.horizontal(|ui| {
-                apply = ui.button("Appliquer").clicked();
+                apply = widgets::pill(ui, "Appliquer", true, theme::GREEN, 110.0).clicked();
                 cancel = ui.button("Annuler").clicked();
                 refresh = ui.button("Rafraîchir les périphériques").clicked();
             });
@@ -490,6 +670,7 @@ impl MixkikApp {
             self.config = new;
             self.restart_engine();
             self.save_now();
+            self.view = View::Mixer;
         }
     }
 }
@@ -529,44 +710,31 @@ impl eframe::App for MixkikApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.update_meters();
 
-        egui::Panel::top("onglets").show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("mixkik").strong().size(18.0));
-                ui.add_space(12.0);
-                let before = self.view;
-                ui.selectable_value(&mut self.view, View::Mixer, "Mixeur");
-                ui.selectable_value(&mut self.view, View::Effects, "Effets micro");
-                ui.selectable_value(&mut self.view, View::Settings, "Réglages");
-                if before != self.view && self.view == View::Settings {
-                    self.draft = None;
-                    self.devices = None;
-                }
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ui
-                        .button("Cacher")
-                        .on_hover_text("Le mixeur continue de tourner")
-                        .clicked()
-                    {
-                        ui.ctx().send_viewport_cmd(ViewportCommand::Close);
-                    }
-                });
-            });
-        });
+        egui::Panel::top("en-tete")
+            .frame(
+                egui::Frame::new()
+                    .fill(theme::PANEL)
+                    .inner_margin(egui::Margin::symmetric(12, 8))
+                    .stroke(Stroke::new(1.0, theme::STRIP_BORDER)),
+            )
+            .show(ui, |ui| self.header(ui));
         if let Some(notice) = self.notice.clone() {
             egui::Panel::bottom("message").show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.colored_label(Color32::LIGHT_RED, notice);
+                    ui.colored_label(theme::RED, notice);
                     if ui.small_button("OK").clicked() {
                         self.notice = None;
                     }
                 });
             });
         }
-        egui::CentralPanel::default().show(ui, |ui| match self.view {
-            View::Mixer => self.mixer_view(ui),
-            View::Effects => self.effects_view(ui),
-            View::Settings => self.settings_view(ui),
-        });
+        egui::CentralPanel::default()
+            .frame(egui::Frame::new().fill(theme::BG).inner_margin(12))
+            .show(ui, |ui| match self.view {
+                View::Mixer => self.mixer_view(ui),
+                View::Effects => self.effects_view(ui),
+                View::Settings => self.settings_view(ui),
+            });
 
         if self.visible {
             ui.ctx().request_repaint_after(FRAME_INTERVAL);
@@ -583,6 +751,103 @@ impl eframe::App for MixkikApp {
     }
 }
 
+// ------------------------------------------------------ Morceaux de tranche
+
+fn with_engine(engine: &Option<Engine>, f: impl FnOnce(&Engine)) {
+    if let Some(e) = engine {
+        f(e);
+    }
+}
+
+fn status_style(status: Status) -> (Color32, &'static str) {
+    match status {
+        Status::Running => (theme::GREEN, "actif"),
+        Status::Waiting => (theme::ORANGE, "en attente"),
+        Status::Error => (theme::RED, "erreur"),
+        Status::Stopped => (theme::TEXT_FAINT, "arrêté"),
+    }
+}
+
+fn status_line(ui: &mut egui::Ui, status: Status, detail: &str) {
+    let (color, text) = status_style(status);
+    ui.horizontal(|ui| {
+        widgets::led(ui, color);
+        ui.add(
+            egui::Label::new(
+                RichText::new(format!("{text} · {detail}"))
+                    .small()
+                    .color(theme::TEXT_DIM),
+            )
+            .truncate(),
+        )
+        .on_hover_text(detail);
+    });
+}
+
+/// Fader + vumètre stéréo, centrés dans la tranche.
+fn fader_block(
+    ui: &mut egui::Ui,
+    meters: &Meters,
+    muted: bool,
+    height: f32,
+    add_fader: impl FnOnce(&mut egui::Ui),
+) {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        let content = 46.0 + 4.0 + 15.0;
+        ui.add_space(((ui.available_width() - content) / 2.0).max(0.0) - 6.0);
+        add_fader(ui);
+        widgets::stereo_meter(ui, meters, height, muted);
+    });
+}
+
+/// Une ligne d'envoi : bouton marche/arrêt + mini-fader. Renvoie vrai si modifié.
+#[allow(clippy::too_many_arguments)]
+fn send_row(
+    ui: &mut egui::Ui,
+    engine: &Option<Engine>,
+    input: usize,
+    output: usize,
+    send: &mut Send,
+    output_name: &str,
+    accent: Color32,
+    max_db: f32,
+) -> bool {
+    let mut changed = false;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        let short: String = output_name
+            .split_whitespace()
+            .next()
+            .unwrap_or(output_name)
+            .chars()
+            .take(7)
+            .collect();
+        if widgets::pill(ui, &short, send.enabled, accent, 54.0)
+            .on_hover_text(format!("Envoyer vers « {output_name} »"))
+            .clicked()
+        {
+            send.enabled = !send.enabled;
+            with_engine(engine, |e| e.set_send(input, output, send.enabled));
+            changed = true;
+        }
+        let width = ui.available_width() - 2.0;
+        let hint = if max_db <= 0.0 {
+            "\nVolume de l'appli dans ton casque (réglé dans Windows, \
+             sans toucher au stream)"
+        } else {
+            ""
+        };
+        let r = widgets::send_fader(ui, &mut send.gain_db, width, accent, send.enabled, max_db)
+            .on_hover_text(format!("{}{hint}", widgets::db_text(send.gain_db)));
+        if r.changed() {
+            with_engine(engine, |e| e.set_send_gain_db(input, output, send.gain_db));
+            changed = true;
+        }
+    });
+    changed
+}
+
 // ------------------------------------------------------ Éditeurs de réglages
 
 fn inputs_editor(ui: &mut egui::Ui, draft: &mut Draft, devices: &DeviceLists) {
@@ -595,32 +860,32 @@ fn inputs_editor(ui: &mut egui::Ui, draft: &mut Draft, devices: &DeviceLists) {
         .zip(draft.apps_text.iter_mut())
         .enumerate();
     for (i, (input, apps_text)) in rows {
-        egui::Frame::group(ui.style()).show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.add(egui::TextEdit::singleline(&mut input.name).desired_width(140.0));
-                match &mut input.source {
-                    Source::Device { name } => {
-                        device_combo(ui, ("in", i), name, &devices.capture);
-                        ui.checkbox(&mut input.effects, "effets micro");
-                    }
-                    Source::Apps { .. } => {
-                        ui.label("Applis :");
-                        ui.add(
-                            egui::TextEdit::singleline(apps_text)
-                                .desired_width(320.0)
-                                .hint_text("Spotify.exe, Discord.exe…"),
-                        )
-                        .on_hover_text(
-                            "Noms des exécutables, séparés par des virgules. \
-                             Le premier lancé est capté.",
-                        );
-                    }
+        ui.horizontal(|ui| {
+            widgets::led(ui, theme::input_accent(i));
+            ui.add(egui::TextEdit::singleline(&mut input.name).desired_width(130.0));
+            match &mut input.source {
+                Source::Device { name } => {
+                    device_combo(ui, ("in", i), name, &devices.capture);
+                    ui.checkbox(&mut input.effects, "effets micro");
                 }
-                if count > 1 && ui.small_button("Supprimer").clicked() {
-                    remove = Some(i);
+                Source::Apps { .. } => {
+                    ui.label("Applis :");
+                    ui.add(
+                        egui::TextEdit::singleline(apps_text)
+                            .desired_width(320.0)
+                            .hint_text("Spotify.exe, Discord.exe…"),
+                    )
+                    .on_hover_text(
+                        "Noms des exécutables, séparés par des virgules. \
+                         Le premier lancé est capté.",
+                    );
                 }
-            });
+            }
+            if count > 1 && ui.small_button("Supprimer").clicked() {
+                remove = Some(i);
+            }
         });
+        ui.end_row();
     }
     if let Some(i) = remove {
         draft.config.inputs.remove(i);
@@ -645,6 +910,7 @@ fn inputs_editor(ui: &mut egui::Ui, draft: &mut Draft, devices: &DeviceLists) {
             draft.apps_text.push(String::new());
         }
     });
+    ui.end_row();
     if !devices.apps.is_empty() {
         ui.label(
             RichText::new(format!(
@@ -652,24 +918,42 @@ fn inputs_editor(ui: &mut egui::Ui, draft: &mut Draft, devices: &DeviceLists) {
                 devices.apps.join(", ")
             ))
             .small()
-            .weak(),
+            .color(theme::TEXT_FAINT),
         );
+        ui.end_row();
     }
 }
 
 fn outputs_editor(ui: &mut egui::Ui, outputs: &mut Vec<Output>, devices: &DeviceLists) {
     let mut remove = None;
+    let mut new_monitor = None;
     let count = outputs.len();
     for (o, output) in outputs.iter_mut().enumerate() {
-        egui::Frame::group(ui.style()).show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.add(egui::TextEdit::singleline(&mut output.name).desired_width(140.0));
-                device_combo(ui, ("out", o), &mut output.device, &devices.render);
-                if count > 1 && ui.small_button("Supprimer").clicked() {
-                    remove = Some(o);
-                }
-            });
+        ui.horizontal(|ui| {
+            widgets::led(ui, theme::output_accent(output.monitor));
+            ui.add(egui::TextEdit::singleline(&mut output.name).desired_width(130.0));
+            device_combo(ui, ("out", o), &mut output.device, &devices.render);
+            if ui
+                .checkbox(&mut output.monitor, "écoute (casque)")
+                .on_hover_text(
+                    "La sortie où tu écoutes. Les applis y jouent directement ; \
+                     mixkik y règle leur volume.",
+                )
+                .changed()
+                && output.monitor
+            {
+                new_monitor = Some(o);
+            }
+            if count > 1 && ui.small_button("Supprimer").clicked() {
+                remove = Some(o);
+            }
         });
+        ui.end_row();
+    }
+    if let Some(m) = new_monitor {
+        for (o, output) in outputs.iter_mut().enumerate() {
+            output.monitor = o == m;
+        }
     }
     if let Some(o) = remove {
         outputs.remove(o);
@@ -682,139 +966,44 @@ fn outputs_editor(ui: &mut egui::Ui, outputs: &mut Vec<Output>, devices: &Device
             ..Output::default()
         });
     }
+    ui.end_row();
 }
 
 // -------------------------------------------------------------- Widgets
 
-fn with_engine(engine: &Option<Engine>, f: impl FnOnce(&Engine)) {
-    if let Some(e) = engine {
-        f(e);
-    }
-}
-
-fn strip_frame(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
-    egui::Frame::group(ui.style()).show(ui, |ui| {
-        ui.set_width(STRIP_WIDTH - 16.0);
-        ui.with_layout(Layout::top_down(Align::Center), add);
-    });
-}
-
-fn strip_header(ui: &mut egui::Ui, name: &str, status: Status, detail: &str) {
-    ui.label(RichText::new(name).strong());
-    let (color, text) = match status {
-        Status::Running => (Color32::from_rgb(46, 204, 113), "actif"),
-        Status::Waiting => (Color32::from_rgb(230, 160, 40), "en attente"),
-        Status::Error => (Color32::from_rgb(231, 76, 60), "erreur"),
-        Status::Stopped => (Color32::from_gray(110), "arrêté"),
-    };
-    ui.horizontal(|ui| {
-        led(ui, color);
-        ui.label(RichText::new(text).small());
-    });
-    ui.add(egui::Label::new(RichText::new(detail).small().weak()).truncate())
-        .on_hover_text(detail);
-}
-
-fn led(ui: &mut egui::Ui, color: Color32) {
-    let (rect, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
-    ui.painter().circle_filled(rect.center(), 4.0, color);
-}
-
-/// Vumètre + fader + bouton muet. Renvoie (gain modifié, muet modifié).
-fn fader(
-    ui: &mut egui::Ui,
-    meter: &MeterState,
-    gain_db: &mut f32,
-    muted: &mut bool,
-) -> (bool, bool) {
-    let mut gain_changed = false;
-    ui.horizontal(|ui| {
-        ui.add_space(14.0);
-        draw_meter(ui, meter, *muted);
-        ui.scope(|ui| {
-            ui.spacing_mut().slider_width = FADER_HEIGHT;
-            let r = ui.add(
-                Slider::new(gain_db, -60.0..=12.0)
-                    .vertical()
-                    .show_value(false),
-            );
-            gain_changed = r.changed();
-            if r.double_clicked() {
-                *gain_db = 0.0;
-                gain_changed = true;
-            }
-            r.on_hover_text("Double-clic : 0 dB");
-        });
-    });
-    ui.label(RichText::new(format!("{gain_db:+.1} dB")).monospace());
-    let label = if *muted { "Muet" } else { "Couper" };
-    let mute_changed = ui
-        .add_sized(
-            [STRIP_WIDTH - 24.0, 22.0],
-            egui::Button::selectable(*muted, label),
-        )
-        .clicked();
-    if mute_changed {
-        *muted = !*muted;
-    }
-    (gain_changed, mute_changed)
-}
-
-fn draw_meter(ui: &mut egui::Ui, meter: &MeterState, muted: bool) {
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(12.0, FADER_HEIGHT), Sense::hover());
-    let painter = ui.painter();
-    painter.rect_filled(rect, 2.0, Color32::from_gray(48));
-    let level = fraction(meter.level_db());
-    let zones = [
-        (FLOOR_DB, -18.0, Color32::from_rgb(46, 204, 113)),
-        (-18.0, -6.0, Color32::from_rgb(241, 196, 15)),
-        (-6.0, 0.0, Color32::from_rgb(231, 76, 60)),
-    ];
-    for (lo, hi, color) in zones {
-        let (a, b) = (fraction(lo), fraction(hi).min(level));
-        if b <= a {
-            continue;
-        }
-        let color = if muted {
-            color.gamma_multiply(0.35)
-        } else {
-            color
-        };
-        let segment = egui::Rect::from_min_max(
-            egui::pos2(rect.left() + 1.0, rect.bottom() - b * rect.height()),
-            egui::pos2(rect.right() - 1.0, rect.bottom() - a * rect.height()),
-        );
-        painter.rect_filled(segment, 1.0, color);
-    }
-    if meter.hold_db() > FLOOR_DB {
-        let y = rect.bottom() - fraction(meter.hold_db()) * rect.height();
-        painter.hline(rect.x_range(), y, Stroke::new(1.5, Color32::WHITE));
-    }
-}
-
-fn section(
+/// Carte avec titre (et case d'activation facultative) contenant une grille.
+fn card(
     ui: &mut egui::Ui,
     title: &str,
     enabled: Option<&mut bool>,
     add: impl FnOnce(&mut egui::Ui),
 ) {
-    egui::Frame::group(ui.style()).show(ui, |ui| {
-        ui.set_width(ui.available_width());
-        let active = match enabled {
-            Some(e) => {
-                ui.checkbox(e, RichText::new(title).strong());
-                *e
-            }
-            None => {
-                ui.label(RichText::new(title).strong());
-                true
-            }
-        };
-        ui.add_enabled_ui(active, |ui| {
-            egui::Grid::new(title).num_columns(2).show(ui, add);
+    egui::Frame::new()
+        .fill(theme::STRIP)
+        .stroke(Stroke::new(1.0, theme::STRIP_BORDER))
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(12)
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            let active = match enabled {
+                Some(e) => {
+                    ui.checkbox(e, RichText::new(title).strong().size(15.0));
+                    *e
+                }
+                None => {
+                    ui.label(RichText::new(title).strong().size(15.0));
+                    true
+                }
+            };
+            ui.add_space(4.0);
+            ui.add_enabled_ui(active, |ui| {
+                egui::Grid::new(title)
+                    .num_columns(2)
+                    .spacing([12.0, 6.0])
+                    .show(ui, add);
+            });
         });
-    });
-    ui.add_space(4.0);
+    ui.add_space(8.0);
 }
 
 fn param(
@@ -824,7 +1013,7 @@ fn param(
     range: RangeInclusive<f32>,
     suffix: &str,
 ) -> bool {
-    ui.label(label);
+    ui.label(RichText::new(label).color(theme::TEXT_DIM));
     let slider = Slider::new(v, range).suffix(suffix).max_decimals(1);
     let changed = ui.add(slider).changed();
     ui.end_row();
@@ -838,7 +1027,7 @@ fn param_log(
     range: RangeInclusive<f32>,
     suffix: &str,
 ) -> bool {
-    ui.label(label);
+    ui.label(RichText::new(label).color(theme::TEXT_DIM));
     let slider = Slider::new(v, range)
         .logarithmic(true)
         .suffix(suffix)
@@ -851,15 +1040,20 @@ fn param_log(
 /// Courbe de réponse de l'égaliseur, de 20 Hz à 20 kHz, ±15 dB.
 fn eq_curve(ui: &mut egui::Ui, params: &Eq3Params, sample_rate: u32) {
     let eq = Eq3::new(params, sample_rate as f32);
-    let size = Vec2::new(ui.available_width(), 90.0);
+    ui.label("");
+    let size = Vec2::new(ui.available_width().max(200.0), 90.0);
     let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
-    let painter = ui.painter();
-    painter.rect_filled(rect, 4.0, Color32::from_gray(24));
-    painter.hline(
-        rect.x_range(),
-        rect.center().y,
-        Stroke::new(1.0, Color32::from_gray(60)),
-    );
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, 6.0, theme::TRACK);
+    for db in [-10.0f32, 0.0, 10.0] {
+        let y = rect.center().y - db / 15.0 * rect.height() * 0.45;
+        let color = if db == 0.0 {
+            theme::STRIP_BORDER
+        } else {
+            theme::STRIP
+        };
+        painter.hline(rect.x_range(), y, Stroke::new(1.0, color));
+    }
     let steps = 120;
     let points: Vec<egui::Pos2> = (0..=steps)
         .map(|k| {
@@ -872,11 +1066,8 @@ fn eq_curve(ui: &mut egui::Ui, params: &Eq3Params, sample_rate: u32) {
             )
         })
         .collect();
-    painter.add(egui::Shape::line(
-        points,
-        Stroke::new(2.0, Color32::from_rgb(52, 152, 219)),
-    ));
-    ui.add_space(4.0);
+    painter.add(egui::Shape::line(points, Stroke::new(2.0, theme::BLUE)));
+    ui.end_row();
 }
 
 fn device_combo(
@@ -895,7 +1086,7 @@ fn device_combo(
             for name in choices {
                 ui.selectable_value(selected, Some(name.clone()), name);
             }
-            // Un périphérique réglé mais absent (ex. VB-Cable pas encore
+            // Un périphérique réglé mais absent (ex. câble virtuel pas encore
             // installé) reste visible et sélectionné.
             if let Some(current) = selected.clone() {
                 let needle = current.to_lowercase();
