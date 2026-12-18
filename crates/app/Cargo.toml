@@ -1,0 +1,30 @@
+[package]
+name = "mixkik"
+description = "Mixeur audio léger pour streamer sous Windows : micro avec effets, applis, casque et mix stream pour OBS."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "mixkik"
+path = "src/main.rs"
+
+[dependencies]
+mixkik-dsp.workspace = true
+mixkik-config.workspace = true
+mixkik-engine.workspace = true
+eframe.workspace = true
+tray-icon.workspace = true
+winreg.workspace = true
+anyhow.workspace = true
+log.workspace = true
+env_logger.workspace = true
+
+[dependencies.windows]
+workspace = true
+features = ["Win32_Foundation", "Win32_System_Console", "Win32_System_Threading"]
+
+[lints]
+workspace = true
