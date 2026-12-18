@@ -56,12 +56,6 @@ impl MeterState {
     }
 }
 
-/// Position (0 → 1) d'un niveau en dB sur l'échelle du vumètre.
-#[must_use]
-pub fn fraction(db: f32) -> f32 {
-    ((db - FLOOR_DB) / -FLOOR_DB).clamp(0.0, 1.0)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -79,13 +73,5 @@ mod tests {
         m.update(0.0, t0 + Duration::from_secs(5));
         assert_eq!(m.level_db(), FLOOR_DB);
         assert_eq!(m.hold_db(), FLOOR_DB);
-    }
-
-    #[test]
-    fn fraction_scale() {
-        assert_eq!(fraction(0.0), 1.0);
-        assert_eq!(fraction(-60.0), 0.0);
-        assert_eq!(fraction(-90.0), 0.0);
-        assert!((fraction(-30.0) - 0.5).abs() < 1e-6);
     }
 }

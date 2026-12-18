@@ -2,20 +2,23 @@
 
 use eframe::egui::{self, Color32, CornerRadius, FontId, Stroke, TextStyle};
 
-pub const BG: Color32 = Color32::from_rgb(0x12, 0x14, 0x19);
-pub const PANEL: Color32 = Color32::from_rgb(0x18, 0x1b, 0x21);
-pub const STRIP: Color32 = Color32::from_rgb(0x1f, 0x23, 0x2b);
-pub const STRIP_BORDER: Color32 = Color32::from_rgb(0x2b, 0x30, 0x3a);
-pub const TRACK: Color32 = Color32::from_rgb(0x0d, 0x0f, 0x13);
-pub const TEXT: Color32 = Color32::from_rgb(0xe6, 0xe8, 0xec);
-pub const TEXT_DIM: Color32 = Color32::from_rgb(0x8a, 0x91, 0x9e);
-pub const TEXT_FAINT: Color32 = Color32::from_rgb(0x5c, 0x63, 0x70);
+pub const BG: Color32 = Color32::from_rgb(0x0e, 0x10, 0x14);
+pub const PANEL: Color32 = Color32::from_rgb(0x15, 0x18, 0x1e);
+pub const STRIP: Color32 = Color32::from_rgb(0x1a, 0x1e, 0x25);
+pub const STRIP_BORDER: Color32 = Color32::from_rgb(0x27, 0x2c, 0x35);
+pub const TRACK: Color32 = Color32::from_rgb(0x0a, 0x0b, 0x0e);
+/// Fond des boutons, interrupteurs et onglets.
+pub const CONTROL: Color32 = Color32::from_rgb(0x25, 0x2a, 0x33);
+pub const CONTROL_HOVER: Color32 = Color32::from_rgb(0x31, 0x37, 0x42);
+pub const TEXT: Color32 = Color32::from_rgb(0xe8, 0xea, 0xee);
+pub const TEXT_DIM: Color32 = Color32::from_rgb(0x8c, 0x93, 0xa0);
+pub const TEXT_FAINT: Color32 = Color32::from_rgb(0x59, 0x60, 0x6c);
 
-pub const GREEN: Color32 = Color32::from_rgb(0x2e, 0xcc, 0x71);
-pub const YELLOW: Color32 = Color32::from_rgb(0xf1, 0xc4, 0x0f);
-pub const ORANGE: Color32 = Color32::from_rgb(0xe6, 0x9a, 0x28);
-pub const RED: Color32 = Color32::from_rgb(0xe7, 0x4c, 0x3c);
-pub const BLUE: Color32 = Color32::from_rgb(0x34, 0x98, 0xdb);
+pub const GREEN: Color32 = Color32::from_rgb(0x34, 0xd3, 0x79);
+pub const YELLOW: Color32 = Color32::from_rgb(0xf5, 0xc5, 0x18);
+pub const ORANGE: Color32 = Color32::from_rgb(0xf0, 0x9a, 0x2a);
+pub const RED: Color32 = Color32::from_rgb(0xef, 0x4b, 0x4b);
+pub const BLUE: Color32 = Color32::from_rgb(0x3b, 0x9c, 0xf0);
 
 /// Couleur d'accent de chaque tranche d'entrée, dans l'ordre.
 const INPUT_ACCENTS: [Color32; 6] = [
@@ -66,7 +69,7 @@ const APP_ACCENTS: [Color32; 12] = [
 #[must_use]
 pub fn output_accent(monitor: bool) -> Color32 {
     if monitor {
-        Color32::from_rgb(0x7f, 0x8c, 0x9d)
+        Color32::from_rgb(0x9a, 0xa7, 0xb8)
     } else {
         BLUE
     }
@@ -84,7 +87,7 @@ pub fn apply(ctx: &egui::Context) {
         v.override_text_color = Some(TEXT);
         v.selection.bg_fill = BLUE.gamma_multiply(0.6);
         v.selection.stroke = Stroke::new(1.0, TEXT);
-        let radius = CornerRadius::same(6);
+        let radius = CornerRadius::same(7);
         for w in [
             &mut v.widgets.noninteractive,
             &mut v.widgets.inactive,
@@ -95,13 +98,17 @@ pub fn apply(ctx: &egui::Context) {
             w.corner_radius = radius;
         }
         v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, STRIP_BORDER);
-        v.widgets.inactive.weak_bg_fill = Color32::from_rgb(0x2a, 0x2f, 0x39);
-        v.widgets.inactive.bg_fill = Color32::from_rgb(0x2a, 0x2f, 0x39);
-        v.widgets.hovered.weak_bg_fill = Color32::from_rgb(0x34, 0x3a, 0x46);
-        v.widgets.hovered.bg_fill = Color32::from_rgb(0x34, 0x3a, 0x46);
+        v.widgets.inactive.weak_bg_fill = CONTROL;
+        v.widgets.inactive.bg_fill = CONTROL;
+        v.widgets.hovered.weak_bg_fill = CONTROL_HOVER;
+        v.widgets.hovered.bg_fill = CONTROL_HOVER;
+        v.widgets.hovered.bg_stroke = Stroke::new(1.0, STRIP_BORDER);
+        v.slider_trailing_fill = true;
 
         style.spacing.item_spacing = egui::vec2(6.0, 6.0);
-        style.spacing.button_padding = egui::vec2(10.0, 4.0);
+        style.spacing.button_padding = egui::vec2(12.0, 5.0);
+        style.spacing.interact_size.y = 26.0;
+        style.spacing.slider_width = 220.0;
         style
             .text_styles
             .insert(TextStyle::Small, FontId::proportional(11.0));
