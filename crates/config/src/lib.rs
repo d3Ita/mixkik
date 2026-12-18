@@ -1,0 +1,441 @@
+//! Réglages de mixkik.
+//!
+//! Tout est stocké dans un seul fichier TOML lisible à la main :
+//! `%APPDATA%\mixkik\config.toml`. Un champ absent prend sa valeur par
+//! défaut, et les valeurs hors limites sont ramenées dans les limites :
+//! un fichier abîmé ne peut pas planter l'application.
+
+#![forbid(unsafe_code)]
+
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+
+pub use mixkik_dsp::{CompressorParams, Eq3Params, GateParams, LimiterParams, MicChainParams};
+use serde::{Deserialize, Serialize};
+
+/// Version du format de fichier.
+pub const CONFIG_VERSION: u32 = 1;
+/// Nom du fichier de réglages.
+pub const FILE_NAME: &str = "config.toml";
+
+/// Erreurs de lecture ou d'écriture des réglages.
+#[derive(Debug, thiserror::Error)]
+pub enum ConfigError {
+    #[error("impossible de lire ou d'écrire {path} : {source}")]
+    Io {
+        path: PathBuf,
+        #[source]
+        source: io::Error,
+    },
+    #[error("fichier de réglages invalide : {0}")]
+    Parse(#[from] toml::de::Error),
+    #[error("impossible d'écrire les réglages : {0}")]
+    Serialize(#[from] toml::ser::Error),
+    #[error("dossier de réglages introuvable (variable APPDATA absente ?)")]
+    NoConfigDir,
+}
+
+/// L'ensemble des réglages.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Config {
+    pub version: u32,
+    pub general: General,
+    /// Effets appliqués aux entrées marquées `effects = true` (le micro).
+    pub mic_effects: MicChainParams,
+    pub inputs: Vec<Input>,
+    pub outputs: Vec<Output>,
+}
+
+/// Réglages généraux.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct General {
+    /// Lancer mixkik à l'ouverture de session Windows.
+    pub start_with_windows: bool,
+    /// Démarrer caché dans la zone de notification.
+    pub start_minimized: bool,
+    /// Fréquence d'échantillonnage interne (Hz).
+    pub sample_rate: u32,
+    /// Réserve entre entrées et sorties, en ms. Plus bas = moins de latence,
+    /// plus haut = plus de marge contre les craquements.
+    pub buffer_ms: u32,
+}
+
+impl Default for General {
+    fn default() -> Self {
+        Self {
+            start_with_windows: false,
+            start_minimized: false,
+            sample_rate: 48_000,
+            buffer_ms: 20,
+        }
+    }
+}
+
+/// D'où vient le son d'une entrée.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Source {
+    /// Un périphérique d'enregistrement (micro…). `name` est un morceau du
+    /// nom affiché par Windows, sans tenir compte des majuscules.
+    /// `None` = périphérique d'enregistrement par défaut.
+    Device { name: Option<String> },
+    /// Le son d'une ou plusieurs applications, capté directement (sans câble
+    /// virtuel) grâce à la capture par processus de Windows 10 2004+.
+    /// Le premier exécutable trouvé en cours d'exécution est utilisé.
+    Apps { executables: Vec<String> },
+}
+
+/// Une tranche d'entrée du mixeur.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Input {
+    pub name: String,
+    pub source: Source,
+    /// Volume en dB (fader).
+    pub gain_db: f32,
+    pub muted: bool,
+    /// Passer cette entrée dans la chaîne d'effets micro.
+    pub effects: bool,
+    /// Identifiants des sorties qui reçoivent cette entrée.
+    pub sends: Vec<String>,
+}
+
+impl Default for Input {
+    fn default() -> Self {
+        Self {
+            name: "Entrée".into(),
+            source: Source::Device { name: None },
+            gain_db: 0.0,
+            muted: false,
+            effects: false,
+            sends: Vec::new(),
+        }
+    }
+}
+
+/// Une sortie (bus) du mixeur.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Output {
+    /// Identifiant court et stable, utilisé par `Input::sends`.
+    pub id: String,
+    pub name: String,
+    /// Morceau du nom du périphérique de lecture ; `None` = sortie par défaut.
+    pub device: Option<String>,
+    pub gain_db: f32,
+    pub muted: bool,
+}
+
+impl Default for Output {
+    fn default() -> Self {
+        Self {
+            id: "sortie".into(),
+            name: "Sortie".into(),
+            device: None,
+            gain_db: 0.0,
+            muted: false,
+        }
+    }
+}
+
+/// Identifiant de la sortie casque par défaut.
+pub const OUTPUT_HEADPHONES: &str = "casque";
+/// Identifiant de la sortie stream par défaut.
+pub const OUTPUT_STREAM: &str = "stream";
+
+impl Default for Config {
+    fn default() -> Self {
+        let apps = |name: &str, exes: &[&str], sends: &[&str]| Input {
+            name: name.into(),
+            source: Source::Apps {
+                executables: exes.iter().map(|s| (*s).into()).collect(),
+            },
+            sends: sends.iter().map(|s| (*s).into()).collect(),
+            ..Input::default()
+        };
+        Self {
+            version: CONFIG_VERSION,
+            general: General::default(),
+            mic_effects: MicChainParams::default(),
+            inputs: vec![
+                Input {
+                    name: "Micro".into(),
+                    source: Source::Device {
+                        name: Some("fifine".into()),
+                    },
+                    effects: true,
+                    sends: vec![OUTPUT_STREAM.into()],
+                    ..Input::default()
+                },
+                apps(
+                    "Jeu",
+                    &["cod.exe", "Warframe.x64.exe", "RocketLeague.exe"],
+                    &[OUTPUT_STREAM],
+                ),
+                apps("Discord", &["Discord.exe"], &[OUTPUT_STREAM]),
+                // Spotify n'est pas envoyé au stream par défaut : OBS le capte
+                // déjà seul sur la piste 1 (pas dans la VOD, à cause des DMCA).
+                apps("Spotify", &["Spotify.exe"], &[]),
+            ],
+            outputs: vec![
+                Output {
+                    id: OUTPUT_HEADPHONES.into(),
+                    name: "Casque".into(),
+                    device: None,
+                    ..Output::default()
+                },
+                Output {
+                    id: OUTPUT_STREAM.into(),
+                    name: "Stream (OBS)".into(),
+                    device: Some("CABLE Input".into()),
+                    ..Output::default()
+                },
+            ],
+        }
+    }
+}
+
+impl Config {
+    /// Lit des réglages depuis du texte TOML, puis les valide.
+    pub fn from_toml(text: &str) -> Result<Self, ConfigError> {
+        let mut config: Config = toml::from_str(text)?;
+        config.sanitize();
+        Ok(config)
+    }
+
+    /// Écrit les réglages en TOML.
+    pub fn to_toml(&self) -> Result<String, ConfigError> {
+        Ok(toml::to_string_pretty(self)?)
+    }
+
+    /// Ramène toutes les valeurs dans des limites raisonnables et répare les
+    /// incohérences (identifiants en double, envois vers une sortie inconnue).
+    pub fn sanitize(&mut self) {
+        self.version = CONFIG_VERSION;
+        let g = &mut self.general;
+        g.sample_rate = match g.sample_rate {
+            44_100 | 48_000 | 96_000 => g.sample_rate,
+            _ => 48_000,
+        };
+        g.buffer_ms = g.buffer_ms.clamp(5, 200);
+
+        let m = &mut self.mic_effects;
+        m.input_gain_db = clamp(m.input_gain_db, -24.0, 24.0, 0.0);
+        let gate = &mut m.gate;
+        gate.threshold_db = clamp(gate.threshold_db, -90.0, 0.0, -45.0);
+        gate.range_db = clamp(gate.range_db, -100.0, 0.0, -80.0);
+        gate.attack_ms = clamp(gate.attack_ms, 0.0, 100.0, 1.0);
+        gate.hold_ms = clamp(gate.hold_ms, 0.0, 2_000.0, 150.0);
+        gate.release_ms = clamp(gate.release_ms, 1.0, 2_000.0, 120.0);
+        let eq = &mut m.eq;
+        eq.low_gain_db = clamp(eq.low_gain_db, -15.0, 15.0, 0.0);
+        eq.low_freq = clamp(eq.low_freq, 20.0, 500.0, 120.0);
+        eq.mid_gain_db = clamp(eq.mid_gain_db, -15.0, 15.0, 0.0);
+        eq.mid_freq = clamp(eq.mid_freq, 200.0, 5_000.0, 1_000.0);
+        eq.mid_q = clamp(eq.mid_q, 0.1, 10.0, 0.8);
+        eq.high_gain_db = clamp(eq.high_gain_db, -15.0, 15.0, 0.0);
+        eq.high_freq = clamp(eq.high_freq, 2_000.0, 20_000.0, 8_000.0);
+        let c = &mut m.compressor;
+        c.threshold_db = clamp(c.threshold_db, -60.0, 0.0, -20.0);
+        c.ratio = clamp(c.ratio, 1.0, 20.0, 3.0);
+        c.knee_db = clamp(c.knee_db, 0.0, 24.0, 6.0);
+        c.attack_ms = clamp(c.attack_ms, 0.0, 200.0, 5.0);
+        c.release_ms = clamp(c.release_ms, 1.0, 2_000.0, 100.0);
+        c.makeup_db = clamp(c.makeup_db, 0.0, 24.0, 4.0);
+        let l = &mut m.limiter;
+        l.ceiling_db = clamp(l.ceiling_db, -20.0, 0.0, -1.0);
+        l.release_ms = clamp(l.release_ms, 1.0, 1_000.0, 60.0);
+
+        let mut seen = Vec::new();
+        self.outputs.retain(|o| {
+            let new = !o.id.is_empty() && !seen.contains(&o.id);
+            seen.push(o.id.clone());
+            new
+        });
+        for o in &mut self.outputs {
+            o.gain_db = clamp(o.gain_db, -60.0, 12.0, 0.0);
+        }
+        let ids: Vec<&str> = self.outputs.iter().map(|o| o.id.as_str()).collect();
+        for i in &mut self.inputs {
+            i.gain_db = clamp(i.gain_db, -60.0, 12.0, 0.0);
+            i.sends.retain(|s| ids.contains(&s.as_str()));
+            i.sends.dedup();
+        }
+    }
+
+    /// Indique si l'entrée `input` est envoyée vers la sortie `output_id`.
+    #[must_use]
+    pub fn sends_to(input: &Input, output_id: &str) -> bool {
+        input.sends.iter().any(|s| s == output_id)
+    }
+
+    /// Chemin du fichier de réglages : `%APPDATA%\mixkik\config.toml`.
+    pub fn default_path() -> Result<PathBuf, ConfigError> {
+        directories::ProjectDirs::from("", "", "mixkik")
+            .map(|d| d.config_dir().join(FILE_NAME))
+            .ok_or(ConfigError::NoConfigDir)
+    }
+
+    /// Charge les réglages. Fichier absent → réglages par défaut. Fichier
+    /// illisible → il est mis de côté (`.toml.bak`) et on repart des défauts.
+    #[must_use]
+    pub fn load_or_default(path: &Path) -> Self {
+        match fs::read_to_string(path) {
+            Ok(text) => match Self::from_toml(&text) {
+                Ok(c) => c,
+                Err(e) => {
+                    log::warn!("{e} — réglages par défaut utilisés");
+                    let backup = path.with_extension("toml.bak");
+                    if let Err(e) = fs::rename(path, &backup) {
+                        log::warn!("sauvegarde de l'ancien fichier impossible : {e}");
+                    }
+                    Self::default()
+                }
+            },
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Self::default(),
+            Err(e) => {
+                log::warn!("lecture de {} impossible : {e}", path.display());
+                Self::default()
+            }
+        }
+    }
+
+    /// Enregistre les réglages de façon atomique (fichier temporaire puis
+    /// renommage) : une coupure pendant l'écriture ne corrompt pas le fichier.
+    pub fn save(&self, path: &Path) -> Result<(), ConfigError> {
+        let io_err = |source| ConfigError::Io {
+            path: path.to_path_buf(),
+            source,
+        };
+        if let Some(dir) = path.parent() {
+            fs::create_dir_all(dir).map_err(io_err)?;
+        }
+        let tmp = path.with_extension("toml.tmp");
+        fs::write(&tmp, self.to_toml()?).map_err(io_err)?;
+        fs::rename(&tmp, path).map_err(io_err)
+    }
+}
+
+/// Borne une valeur ; une valeur non numérique (NaN) prend la valeur par défaut.
+fn clamp(v: f32, min: f32, max: f32, default: f32) -> f32 {
+    if v.is_nan() {
+        default
+    } else {
+        v.clamp(min, max)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_roundtrip() {
+        let c = Config::default();
+        let text = c.to_toml().unwrap();
+        let back = Config::from_toml(&text).unwrap();
+        assert_eq!(c, back);
+    }
+
+    #[test]
+    fn defaults_are_already_sane() {
+        let mut c = Config::default();
+        let before = c.clone();
+        c.sanitize();
+        assert_eq!(c, before);
+    }
+
+    #[test]
+    fn spotify_not_sent_to_stream_by_default() {
+        let c = Config::default();
+        let spotify = c.inputs.iter().find(|i| i.name == "Spotify").unwrap();
+        assert!(!Config::sends_to(spotify, OUTPUT_STREAM));
+        let mic = c.inputs.iter().find(|i| i.effects).unwrap();
+        assert!(Config::sends_to(mic, OUTPUT_STREAM));
+    }
+
+    #[test]
+    fn missing_fields_take_defaults() {
+        let c = Config::from_toml("[general]\nbuffer_ms = 30\n").unwrap();
+        assert_eq!(c.general.buffer_ms, 30);
+        assert_eq!(c.general.sample_rate, 48_000);
+        assert_eq!(c.outputs.len(), 2);
+        assert_eq!(c.mic_effects, MicChainParams::default());
+    }
+
+    #[test]
+    fn out_of_range_values_are_clamped() {
+        let text = r#"
+            [general]
+            sample_rate = 12345
+            buffer_ms = 0
+
+            [mic_effects.compressor]
+            ratio = 0.2
+            threshold_db = 50.0
+
+            [[outputs]]
+            id = "a"
+            gain_db = 99.0
+
+            [[outputs]]
+            id = "a"
+
+            [[inputs]]
+            name = "Micro"
+            gain_db = -500.0
+            sends = ["a", "inconnue"]
+            source = { type = "device", name = "fifine" }
+        "#;
+        let c = Config::from_toml(text).unwrap();
+        assert_eq!(c.general.sample_rate, 48_000);
+        assert_eq!(c.general.buffer_ms, 5);
+        assert_eq!(c.mic_effects.compressor.ratio, 1.0);
+        assert_eq!(c.mic_effects.compressor.threshold_db, 0.0);
+        assert_eq!(c.outputs.len(), 1, "identifiant en double supprimé");
+        assert_eq!(c.outputs[0].gain_db, 12.0);
+        assert_eq!(c.inputs[0].gain_db, -60.0);
+        assert_eq!(c.inputs[0].sends, vec!["a".to_string()]);
+    }
+
+    #[test]
+    fn app_source_parses() {
+        let text = r#"
+            [[inputs]]
+            name = "Jeu"
+            source = { type = "apps", executables = ["cod.exe"] }
+        "#;
+        let c = Config::from_toml(text).unwrap();
+        assert_eq!(
+            c.inputs[0].source,
+            Source::Apps {
+                executables: vec!["cod.exe".into()]
+            }
+        );
+    }
+
+    #[test]
+    fn save_and_load_from_disk() {
+        let dir = std::env::temp_dir().join(format!("mixkik-test-{}", std::process::id()));
+        let path = dir.join(FILE_NAME);
+        let mut c = Config::default();
+        c.general.buffer_ms = 42;
+        c.save(&path).unwrap();
+        assert_eq!(Config::load_or_default(&path), c);
+
+        // Fichier corrompu : défauts + copie de sauvegarde.
+        fs::write(&path, "ceci n'est pas du toml [[[").unwrap();
+        assert_eq!(Config::load_or_default(&path), Config::default());
+        assert!(path.with_extension("toml.bak").exists());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn missing_file_gives_defaults() {
+        let path = std::env::temp_dir().join("mixkik-n-existe-pas/config.toml");
+        assert_eq!(Config::load_or_default(&path), Config::default());
+    }
+}
