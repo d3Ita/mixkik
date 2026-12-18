@@ -3,7 +3,9 @@ name: CI
 on:
   push:
     branches: [main]
+    tags: ["v*"]
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -42,18 +44,66 @@ jobs:
       - run: cargo check --workspace --all-targets
 
   build:
-    name: exécutable Windows
+    name: exécutable et installateur Windows
     needs: check
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - run: cargo build --release --workspace --examples
+      - run: cargo build --release --workspace --bins --examples
+
+      - name: Version
+        id: version
+        shell: pwsh
+        run: |
+          $v = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
+          "version=$v" >> $env:GITHUB_OUTPUT
+          if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME -ne "v$v") {
+            throw "Le tag $env:GITHUB_REF_NAME ne correspond pas à la version $v de Cargo.toml"
+          }
+
+      - name: Installateur (Inno Setup)
+        shell: pwsh
+        run: |
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) { choco install innosetup -y --no-progress | Out-Null }
+          & $iscc /Qp "/DVersion=${{ steps.version.outputs.version }}" packaging\mixkik.iss
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Archive portable
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force target/portable | Out-Null
+          Copy-Item target/release/mixkik.exe, LICENSE, README.md target/portable/
+          Compress-Archive -Path target/portable/* -DestinationPath "target/installer/mixkik-${{ steps.version.outputs.version }}-portable.zip" -Force
+
       - uses: actions/upload-artifact@v4
         with:
           name: mixkik-windows-x64
           path: |
-            target/release/mixkik.exe
+            target/installer/*
             target/release/examples/tone.exe
           if-no-files-found: error
+
+  release:
+    name: publication de la version
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build, msrv]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: mixkik-windows-x64
+          path: dist
+      - name: Release GitHub
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "mixkik ${GITHUB_REF_NAME#v}" \
+            --generate-notes \
+            dist/installer/*.exe dist/installer/*.zip
