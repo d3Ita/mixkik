@@ -1,0 +1,17 @@
+[package]
+name = "mixkik-dsp"
+description = "Traitements audio temps réel de mixkik : noise gate, compresseur, égaliseur, limiteur, rééchantillonnage adaptatif."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+serde = ["dep:serde"]
+
+[dependencies]
+serde = { workspace = true, optional = true }
+
+[lints]
+workspace = true
