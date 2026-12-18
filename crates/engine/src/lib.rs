@@ -3,24 +3,31 @@
 //! # Architecture
 //!
 //! ```text
-//!  thread capture « Micro »  ─┐ (effets)          ┌─> thread lecture « Casque »
-//!  thread capture « Jeu »    ─┼── files rtrb ─────┤
-//!  thread capture « Discord »─┤  (une par couple  └─> thread lecture « Stream » ─> CABLE Input ─> OBS
-//!  thread capture « Spotify »─┘   entrée/sortie)
+//!  thread capture « Micro » ─(effets)─┐                    ┌─> thread lecture « Casque »
+//!  emplacement appli 1 (Discord) ─────┼── files rtrb ──────┤
+//!  emplacement appli 2 (Spotify) ─────┤  (une par couple   └─> thread lecture « Stream » ─> OBS
+//!  emplacement appli 3 (jeu) ─────────┘   entrée/sortie)
+//!                    ▲
+//!  thread de contrôle : détecte les applis qui ont une session audio,
+//!  les range dans les emplacements libres, règle leur volume casque.
 //! ```
 //!
 //! * Chaque entrée et chaque sortie a son propre thread WASAPI en mode
-//!   « event-driven », enregistré auprès du service MMCSS « Pro Audio ».
+//!   « event-driven », enregistré auprès du service MMCSS « Pro Audio »
+//!   pendant qu'il traite du son.
+//! * Les emplacements d'applis (voir [`MAX_APPS`]) et leurs files sont
+//!   préparés au démarrage : une appli qui apparaît ne déclenche aucune
+//!   allocation côté audio.
 //! * Les entrées écrivent dans une file sans verrou (`rtrb`) par sortie.
 //! * Chaque sortie lit ses files au rythme de sa propre horloge et corrige la
 //!   dérive avec un rééchantillonneur adaptatif (`mixkik_dsp::AdaptiveResampler`).
 //! * Faders, mutes et envois sont des atomiques : l'interface les change sans
 //!   jamais bloquer le son. Les réglages d'effets passent par une file `rtrb`.
-//! * Aucune allocation ni aucun verrou dans les boucles audio : toute la
-//!   mémoire est réservée avant le démarrage du flux.
+//! * Aucune allocation ni aucun verrou dans les boucles audio.
 
 #![cfg(windows)]
 
+pub mod apps;
 mod capture;
 mod control;
 pub mod devices;
@@ -32,8 +39,9 @@ mod rt;
 pub mod sessions;
 pub mod shared;
 
-pub use engine::Engine;
+pub use engine::{Engine, MAX_APPS};
 pub use error::EngineError;
 pub use shared::{
-    AtomicF32, EngineShared, InputShared, OutputShared, SendShared, Status, StereoPeak,
+    AppSlot, AtomicF32, EngineShared, InputKind, InputShared, OutputShared, SendShared, Status,
+    StereoPeak,
 };

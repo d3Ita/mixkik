@@ -5,16 +5,18 @@ Rust. Pas de pilote maison, et il consomme moins de 1 % d'un cœur de
 processeur.
 
 ```
- Micro (fifine) ── effets ──┐
- Jeu      (capté direct) ───┼──► Casque   (volume de chaque appli réglé par mixkik)
- Discord  (capté direct) ───┤
- Spotify  (capté direct) ───┴──► Stream ──► CABLE Input ──► OBS
+ Micro ── effets ───────────┐
+ chaque appli qui sort du   ├──► Casque   (volume de chaque appli réglé par mixkik)
+ son, détectée toute seule ─┴──► Stream ──► CABLE Input ──► OBS
 ```
 
 ## Ce que ça fait
 
-- **Entrées** : le micro, et le son de n'importe quelle appli (jeu, Discord,
-  Spotify…) capté directement, sans câble virtuel ni réglage dans Windows.
+- **Chaque appli a sa tranche, toute seule** : dès qu'un programme sort du
+  son (jeu, Discord, Spotify, navigateur…), il apparaît dans le mixeur avec
+  son nom ; quand il s'arrête, sa tranche disparaît. Rien à déclarer, rien de
+  préréglé.
+- **Le micro** : celui choisi dans Windows, ou un autre au choix.
 - **Effets micro** : noise gate, égaliseur 3 bandes, compresseur, limiteur.
 - **Sorties** : le casque, et un mix « stream » envoyé à OBS par VB-Cable.
 - **Deux mix séparés** : chaque entrée a son propre niveau vers le casque et
@@ -67,11 +69,11 @@ gardés dans `%APPDATA%\mixkik`.
 
 ### Spotify et les DMCA
 
-Par défaut, **Spotify n'est pas envoyé au stream** : tout ce qui passe par
-VB-Cable arrive sur les mêmes pistes, VOD comprise. Garde la source Spotify
-d'OBS que tu as déjà, uniquement sur la piste 1 (live). mixkik règle quand
-même son volume dans ton casque ; un clic sur « Stream » l'envoie au stream
-si tu ne tiens pas à la séparation live / VOD.
+Une appli qui apparaît pour la première fois **n'est envoyée nulle part
+ailleurs que dans ton casque** : c'est toi qui choisis ce qui part au stream,
+d'un clic sur « Stream ». Tout ce qui passe par VB-Cable arrive sur les mêmes
+pistes, VOD comprise : laisse Spotify hors du stream et garde la source
+Spotify d'OBS que tu as déjà, uniquement sur la piste 1 (live).
 
 ## Utilisation
 
@@ -82,17 +84,25 @@ si tu ne tiens pas à la séparation live / VOD.
 - **Muet** : coupe une entrée ou une sortie, en douceur (pas de clic).
 - **Effets micro** : l'onglet du même nom règle gate, égaliseur, compresseur
   et limiteur en direct. Le témoin « gate » s'allume quand tu parles.
-- **Réglages** : choix des périphériques, des applis à capter, ajout ou
-  suppression d'entrées et de sorties, lancement avec Windows.
+- **Réglages** : choix du micro et des sorties, applis retenues, lancement
+  avec Windows.
 - **La croix** cache la fenêtre : le mixeur continue de tourner. Pour quitter,
   clic droit sur l'icône dans la zone de notification → *Quitter*.
 
-### Le jeu
+### Les applis
 
-L'entrée « Jeu » capte le premier exécutable lancé parmi une liste. Par défaut :
-`cod.exe`, `Warframe.x64.exe`, `RocketLeague.exe`. Si ton jeu n'est pas
-reconnu, ouvre *Réglages* pendant qu'il tourne : la liste « Applis qui ont du
-son ouvert en ce moment » donne le nom exact à ajouter.
+- mixkik regarde chaque seconde quels programmes ont du son
+  ouvert dans Windows. Chacun prend sa tranche, avec le nom du programme
+  (« Discord », « Call of Duty »…) et un voyant : vert quand il joue, gris
+  quand il est silencieux.
+- Une appli qui lance plusieurs processus (Discord, Spotify, les
+  navigateurs) n'a qu'une tranche. Windows sépare le son par programme, pas
+  par fenêtre ni par onglet : tous les onglets d'un navigateur partagent sa
+  tranche.
+- **mixkik retient ce que tu règles** sur une appli (niveau, muet, envois) et
+  le réapplique à chaque fois qu'elle revient. *Réglages → Applis retenues*
+  permet d'en oublier une.
+- Jusqu'à 24 applis en même temps.
 
 ### Le volume des applis dans le casque
 
@@ -121,7 +131,7 @@ L'interface l'écrit toute seule ; un fichier abîmé est mis de côté
 
 ```powershell
 mixkik --list-devices      # périphériques audio
-mixkik --list-apps         # applis qui jouent du son
+mixkik --list-apps         # applis détectées en ce moment
 mixkik --headless          # le mixeur sans interface, avec les niveaux chaque seconde
 ```
 
@@ -152,7 +162,7 @@ cargo test --workspace
 |------------------|------|
 | `crates/dsp`     | Effets et rééchantillonnage. Pur calcul, testé, sans allocation. |
 | `crates/config`  | Lecture, validation et sauvegarde des réglages. |
-| `crates/engine`  | Moteur audio WASAPI : un thread par entrée et par sortie. |
+| `crates/engine`  | Moteur audio WASAPI, détection des applis, volume casque. |
 | `crates/app`     | Interface egui, icône de notification, ligne de commande. |
 | `packaging`      | Script de l'installateur (Inno Setup). |
 | `driver`         | Réservé au futur pilote virtuel (optionnel, pas encore commencé). |
@@ -170,8 +180,13 @@ cargo test --workspace
   interpolation cubique). Windows gère déjà les conversions 44,1 / 48 kHz,
   il ne reste qu'un écart de quelques millièmes : pas besoin d'un
   rééchantillonneur lourd.
-- **Capture par application** (Windows 10 2004+) : le son de Spotify, Discord
-  ou du jeu est lu directement, sans câble virtuel supplémentaire.
+- **Capture par application** (Windows 10 2004+) : le son de chaque appli est
+  lu directement, sans câble virtuel supplémentaire.
+- **Détection automatique** : un thread de contrôle liste les sessions audio
+  de Windows (toutes les sorties), regroupe les processus d'une même appli et
+  la range dans un emplacement libre. Les emplacements et leurs files sont
+  préparés au démarrage : l'arrivée d'une appli ne provoque aucune
+  allocation dans les threads audio.
 - **Volume casque des applis** : un thread de contrôle (hors temps réel)
   règle le volume de session Windows de chaque appli. La capture par
   application passe *après* ce volume ; le thread de capture la multiplie

@@ -28,6 +28,8 @@ pub(crate) struct Route {
     pub gain: SmoothedGain,
     /// Vrai tant que la file n'a pas atteint sa réserve (démarrage ou coupure).
     pub prefilling: bool,
+    /// Génération de l'emplacement d'appli vue en dernier (voir `AppSlot`).
+    pub generation: u32,
 }
 
 pub(crate) struct RenderWorker {
@@ -42,7 +44,6 @@ pub(crate) struct RenderWorker {
 impl RenderWorker {
     pub fn run(mut self) {
         crate::devices::init_com();
-        let _mmcss = boost_current_thread();
         while !self.stop.load(Relaxed) {
             match self.stream() {
                 Ok(()) => break,
@@ -80,6 +81,7 @@ impl RenderWorker {
         let event = client.set_get_eventhandle()?;
         let render = client.get_audiorenderclient()?;
         let buffer_frames = client.get_buffer_size()? as usize;
+        let _mmcss = boost_current_thread();
 
         // Mémoire réservée une fois pour toutes.
         let mut mix = vec![0.0f32; buffer_frames * 2];
@@ -138,11 +140,29 @@ impl RenderWorker {
         for route in &mut self.routes {
             let input = &self.shared.inputs[route.input];
             // Une appli joue déjà directement dans le casque : ne pas la doubler.
-            let gain = if input.is_app && output.monitor {
+            let gain = if input.is_app() && output.monitor {
                 0.0
             } else {
                 input.send_gain(self.index)
             };
+
+            if input.is_app() {
+                let generation = input.app.generation();
+                if generation != route.generation {
+                    // Nouvelle appli dans l'emplacement : on jette ce qui reste
+                    // de l'ancienne et on démarre directement au bon niveau.
+                    route.generation = generation;
+                    let stale = route.consumer.slots();
+                    if let Ok(chunk) = route.consumer.read_chunk(stale) {
+                        chunk.commit_all();
+                    }
+                    route.prefilling = true;
+                    route.gain = SmoothedGain::new(gain, self.shared.sample_rate as f32, FADER_MS);
+                }
+                if input.app.pid() == 0 {
+                    continue;
+                }
+            }
             route.gain.set_target(gain);
 
             let target = route.drift.target_frames();

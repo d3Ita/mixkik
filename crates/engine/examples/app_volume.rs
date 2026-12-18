@@ -18,7 +18,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     };
     let volume: f32 = volume.parse()?;
-    let n = mixkik_engine::sessions::apply(&tree, volume, false)?;
+    let n = mixkik_engine::sessions::apply(&tree, volume)?;
     println!("{exe} : volume {volume} appliqué à {n} session(s)");
     Ok(())
 }

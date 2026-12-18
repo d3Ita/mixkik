@@ -1,24 +1,30 @@
 //! Démarrage et pilotage du moteur.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
-use mixkik_config::Config;
+use mixkik_config::{AppSettings, Config, Source};
 use mixkik_dsp::{
     AdaptiveResampler, DriftController, MicChain, MicChainParams, SmoothedGain, db_to_gain,
 };
 use rtrb::{Producer, RingBuffer};
 
-use crate::capture::CaptureWorker;
+use crate::capture::{CaptureSource, CaptureWorker};
 use crate::control::ControlWorker;
 use crate::render::{RenderWorker, Route, fader_ms};
 use crate::shared::{
-    AtomicF32, EngineShared, InputShared, OutputShared, SendShared, StatusCell, StereoPeak,
+    AtomicF32, EngineShared, InputKind, InputShared, OutputShared, SendShared, StatusCell,
+    StereoPeak,
 };
 
-/// Capacité de chaque file entrée → sortie, en secondes.
-const QUEUE_SECONDS: usize = 1;
+/// Capacité des files d'un périphérique vers une sortie, en millisecondes.
+const DEVICE_QUEUE_MS: usize = 1_000;
+/// Capacité des files d'une appli vers une sortie, en millisecondes.
+const APP_QUEUE_MS: usize = 500;
+/// Nombre d'applis captées en même temps, au plus. Les emplacements sont
+/// préparés au démarrage : aucune allocation quand une appli apparaît.
+pub const MAX_APPS: usize = 24;
 
 /// Le moteur en marche. Il s'arrête proprement quand on le détruit.
 pub struct Engine {
@@ -26,50 +32,56 @@ pub struct Engine {
     stop: Arc<AtomicBool>,
     threads: Vec<JoinHandle<()>>,
     effect_params: Vec<Producer<MicChainParams>>,
+    config: Arc<Mutex<Config>>,
 }
 
 impl Engine {
-    /// Démarre un thread par entrée et par sortie. Ne peut pas échouer :
-    /// un périphérique absent est signalé dans son statut et réessayé.
+    /// Démarre un thread par périphérique, par emplacement d'appli et par
+    /// sortie, plus le thread de contrôle qui détecte les applis. Ne peut
+    /// pas échouer : un périphérique absent est signalé et réessayé.
     #[must_use]
     pub fn start(config: &Config) -> Self {
         let sample_rate = config.general.sample_rate;
         let sr = sample_rate as f32;
         let target_frames = (sample_rate * config.general.buffer_ms / 1_000) as usize;
-        let capacity = sample_rate as usize * 2 * QUEUE_SECONDS;
+        let queue = |ms: usize| sample_rate as usize * 2 * ms / 1_000;
         let n_out = config.outputs.len();
+        let devices: Vec<_> = config.inputs.iter().filter(|i| !i.is_app()).collect();
+
+        let mut inputs = Vec::with_capacity(devices.len() + MAX_APPS);
+        for d in &devices {
+            let sends = config
+                .outputs
+                .iter()
+                .map(|o| {
+                    let send = d.send(&o.id);
+                    SendShared {
+                        enabled: AtomicBool::new(send.is_some_and(|s| s.enabled)),
+                        gain: AtomicF32::new(db_to_gain(send.map_or(0.0, |s| s.gain_db))),
+                    }
+                })
+                .collect();
+            let mut input = InputShared::new(InputKind::Device, &d.name, sends);
+            input.gain.store(db_to_gain(d.gain_db));
+            input.muted.store(d.muted, Relaxed);
+            input.has_effects = d.effects;
+            inputs.push(input);
+        }
+        for _ in 0..MAX_APPS {
+            let sends = config
+                .outputs
+                .iter()
+                .map(|_| SendShared {
+                    enabled: AtomicBool::new(false),
+                    gain: AtomicF32::new(1.0),
+                })
+                .collect();
+            inputs.push(InputShared::new(InputKind::App, "", sends));
+        }
 
         let shared = Arc::new(EngineShared {
             sample_rate,
-            inputs: config
-                .inputs
-                .iter()
-                .map(|i| InputShared {
-                    name: i.name.clone(),
-                    gain: AtomicF32::new(db_to_gain(i.gain_db)),
-                    muted: AtomicBool::new(i.muted),
-                    sends: config
-                        .outputs
-                        .iter()
-                        .map(|o| {
-                            let send = i.send(&o.id);
-                            SendShared {
-                                enabled: AtomicBool::new(send.is_some_and(|s| s.enabled)),
-                                gain: AtomicF32::new(db_to_gain(send.map_or(0.0, |s| s.gain_db))),
-                            }
-                        })
-                        .collect(),
-                    peak: StereoPeak::default(),
-                    state: StatusCell::default(),
-                    overflows: AtomicU32::new(0),
-                    gate_open: AtomicBool::new(false),
-                    reduction_db: AtomicF32::default(),
-                    has_effects: i.effects,
-                    is_app: i.is_app(),
-                    app_volume: AtomicF32::new(1.0),
-                    app_sessions: AtomicU32::new(0),
-                })
-                .collect(),
+            inputs: inputs.into_boxed_slice(),
             outputs: config
                 .outputs
                 .iter()
@@ -87,37 +99,53 @@ impl Engine {
         });
         let stop = Arc::new(AtomicBool::new(false));
 
-        // Une file par couple (entrée, sortie).
+        // Une file par couple (entrée, sortie). Les applis jouent déjà
+        // directement dans le casque : pas de file vers la sortie d'écoute.
         let mut routes: Vec<Vec<Route>> = (0..n_out).map(|_| Vec::new()).collect();
         let mut captures = Vec::new();
         let mut effect_params = Vec::new();
-        for (index, input) in config.inputs.iter().enumerate() {
+        for (index, input) in shared.inputs.iter().enumerate() {
+            let is_app = input.is_app();
+            let capacity = queue(if is_app {
+                APP_QUEUE_MS
+            } else {
+                DEVICE_QUEUE_MS
+            });
             let mut producers = Vec::with_capacity(n_out);
             for (o, output_routes) in routes.iter_mut().enumerate() {
+                if is_app && shared.outputs[o].monitor {
+                    continue;
+                }
                 let (producer, consumer) = RingBuffer::new(capacity);
                 producers.push(producer);
-                let initial = if input.is_app() && shared.outputs[o].monitor {
-                    0.0
-                } else {
-                    shared.inputs[index].send_gain(o)
-                };
                 output_routes.push(Route {
                     input: index,
                     consumer,
                     resampler: AdaptiveResampler::new(),
                     drift: DriftController::new(target_frames, sample_rate),
-                    gain: SmoothedGain::new(initial, sr, fader_ms()),
+                    gain: SmoothedGain::new(input.send_gain(o), sr, fader_ms()),
                     prefilling: true,
+                    generation: 0,
                 });
             }
-            let effects = input.effects.then(|| {
-                let (tx, rx) = RingBuffer::new(64);
-                effect_params.push(tx);
-                (MicChain::new(&config.mic_effects, sr), rx)
-            });
+            let (source, effects) = if is_app {
+                (CaptureSource::AppSlot, None)
+            } else {
+                let device = devices[index];
+                let name = match &device.source {
+                    Source::Device { name } => name.clone(),
+                    Source::Apps { .. } => None,
+                };
+                let effects = device.effects.then(|| {
+                    let (tx, rx) = RingBuffer::new(64);
+                    effect_params.push(tx);
+                    (MicChain::new(&config.mic_effects, sr), rx)
+                });
+                (CaptureSource::Device(name), effects)
+            };
             captures.push(CaptureWorker {
                 index,
-                source: input.source.clone(),
+                source,
                 shared: Arc::clone(&shared),
                 stop: Arc::clone(&stop),
                 producers,
@@ -149,13 +177,18 @@ impl Engine {
             }));
         }
         for worker in captures {
-            let name = format!("mixkik entrée {}", shared.inputs[worker.index].name);
+            let name = if worker.index < devices.len() {
+                format!("mixkik entrée {}", shared.inputs[worker.index].name())
+            } else {
+                format!("mixkik appli {}", worker.index - devices.len() + 1)
+            };
             threads.push(spawn(name, move || worker.run()));
         }
+        let config = Arc::new(Mutex::new(config.clone()));
         let control = ControlWorker {
             shared: Arc::clone(&shared),
             stop: Arc::clone(&stop),
-            sources: config.inputs.iter().map(|i| i.source.clone()).collect(),
+            config: Arc::clone(&config),
         };
         threads.push(spawn("mixkik contrôle".into(), move || control.run()));
 
@@ -164,6 +197,22 @@ impl Engine {
             stop,
             threads,
             effect_params,
+            config,
+        }
+    }
+
+    /// Retient les réglages d'une appli : ils seront appliqués à chaque fois
+    /// qu'elle réapparaîtra pendant que le moteur tourne.
+    pub fn remember_app(&self, settings: &AppSettings) {
+        if let Ok(mut c) = self.config.lock() {
+            c.remember_app(settings.clone());
+        }
+    }
+
+    /// Oublie les réglages d'une appli.
+    pub fn forget_app(&self, key: &str) {
+        if let Ok(mut c) = self.config.lock() {
+            c.forget_app(key);
         }
     }
 

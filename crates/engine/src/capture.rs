@@ -1,82 +1,100 @@
-//! Threads de capture : un par entrée (micro ou application).
+//! Threads de capture : un par micro, et un par emplacement d'appli.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use mixkik_config::Source;
 use mixkik_dsp::{MicChain, MicChainParams, SmoothedGain};
 use rtrb::{Consumer, Producer};
 use wasapi::{AudioClient, Direction, SampleType, StreamMode, WaveFormat};
 
 use crate::EngineError;
 use crate::devices::find_device;
-use crate::process::{find_app_root, is_alive, list_processes};
 use crate::rt::{boost_current_thread, sleep_unless_stopped};
-use crate::shared::{EngineShared, Status};
+use crate::shared::{EngineShared, InputShared, Status};
 
 /// Taille du tampon WASAPI demandé en capture (100 ms : grande marge, sans
 /// effet sur la latence car on lit dès que l'événement arrive).
 const CAPTURE_BUFFER_HNS: i64 = 1_000_000;
-/// Délai avant de réessayer après une erreur ou une absence.
+/// Délai avant de réessayer un périphérique absent ou en erreur.
 const RETRY_DELAY: Duration = Duration::from_secs(2);
+/// Un emplacement libre vérifie s'il a reçu une appli à ce rythme.
+const IDLE_POLL: Duration = Duration::from_millis(150);
+/// Volume Windows minimal pris en compte : en dessous, on ne compense plus.
+const MIN_APP_VOLUME: f32 = 1e-4;
+
+/// Ce que capte un thread.
+pub(crate) enum CaptureSource {
+    /// Un périphérique d'enregistrement ; `None` = celui de Windows.
+    Device(Option<String>),
+    /// L'appli placée dans cet emplacement par le thread de contrôle.
+    AppSlot,
+}
 
 /// Tout ce dont a besoin le thread d'une entrée.
 pub(crate) struct CaptureWorker {
     pub index: usize,
-    pub source: Source,
+    pub source: CaptureSource,
     pub shared: Arc<EngineShared>,
     pub stop: Arc<AtomicBool>,
-    /// Une file par sortie, dans l'ordre des sorties.
+    /// Une file par sortie qui reçoit cette entrée.
     pub producers: Vec<Producer<f32>>,
     /// Chaîne d'effets et file de réglages, pour l'entrée micro.
     pub effects: Option<(MicChain, Consumer<MicChainParams>)>,
-    /// Compensation du volume Windows de l'appli (voir `InputShared::app_volume`).
+    /// Compensation du volume Windows de l'appli (voir `AppSlot::volume`).
     pub compensation: SmoothedGain,
 }
-
-/// Volume Windows minimal pris en compte : en dessous, on ne compense plus.
-const MIN_APP_VOLUME: f32 = 1e-4;
 
 impl CaptureWorker {
     pub fn run(mut self) {
         crate::devices::init_com();
-        let _mmcss = boost_current_thread();
         let shared = Arc::clone(&self.shared);
-        let state = &shared.inputs[self.index].state;
+        let input = &shared.inputs[self.index];
         while !self.stop.load(Relaxed) {
-            match self.stream() {
-                Ok(()) => break,
-                Err(e) => {
-                    let status = if e.is_waiting() {
-                        Status::Waiting
-                    } else {
-                        Status::Error
-                    };
-                    if status == Status::Error {
-                        log::warn!("entrée « {} » : {e}", self.shared.inputs[self.index].name);
-                    }
-                    state.set(status, e.to_string());
-                    sleep_unless_stopped(&self.stop, RETRY_DELAY);
+            let generation = input.app.generation();
+            if input.is_app() && input.app.pid() == 0 {
+                sleep_unless_stopped(&self.stop, IDLE_POLL);
+                continue;
+            }
+            if let Err(e) = self.stream(input, generation) {
+                let status = if e.is_waiting() {
+                    Status::Waiting
+                } else {
+                    Status::Error
+                };
+                if status == Status::Error {
+                    log::warn!("entrée « {} » : {e}", input.name());
+                }
+                input.state.set(status, e.to_string());
+                // On réessaie plus tard, ou tout de suite si l'appli a changé.
+                let mut waited = Duration::ZERO;
+                while waited < RETRY_DELAY
+                    && !self.stop.load(Relaxed)
+                    && input.app.generation() == generation
+                {
+                    sleep_unless_stopped(&self.stop, IDLE_POLL);
+                    waited += IDLE_POLL;
                 }
             }
         }
-        state.set(Status::Stopped, "");
+        input.state.set(Status::Stopped, "");
     }
 
-    /// Ouvre la source et lit en boucle jusqu'à l'arrêt (Ok) ou une erreur.
-    fn stream(&mut self) -> Result<(), EngineError> {
+    /// Ouvre la source et lit en boucle jusqu'à l'arrêt ou au changement
+    /// d'appli (Ok), ou une erreur.
+    fn stream(&mut self, input: &InputShared, generation: u32) -> Result<(), EngineError> {
         let sample_rate = self.shared.sample_rate as usize;
-        let (mut client, label, watched_pid) = match &self.source {
-            Source::Device { name } => {
+        let (mut client, label) = match &self.source {
+            CaptureSource::Device(name) => {
                 let (device, label) = find_device(Direction::Capture, name.as_deref())?;
-                (device.get_iaudioclient()?, label, None)
+                (device.get_iaudioclient()?, label)
             }
-            Source::Apps { executables } => {
-                let app = find_app_root(&list_processes(), executables)
-                    .ok_or_else(|| EngineError::AppNotRunning(executables.join(", ")))?;
-                let client = AudioClient::new_application_loopback_client(app.pid, true)?;
-                (client, app.exe, Some(app.pid))
+            CaptureSource::AppSlot => {
+                let pid = input.app.pid();
+                // `true` : l'appli et tous ses processus enfants.
+                let client = AudioClient::new_application_loopback_client(pid, true)?;
+                self.compensation = SmoothedGain::new(1.0, sample_rate as f32, 15.0);
+                (client, input.app.key())
             }
         };
 
@@ -95,14 +113,14 @@ impl CaptureWorker {
         let mut stereo = vec![0.0f32; sample_rate * 2];
         let mut mono = vec![0.0f32; sample_rate];
 
+        // Priorité audio seulement pendant la capture : un emplacement libre
+        // n'occupe pas de place auprès du service MMCSS.
+        let _mmcss = boost_current_thread();
         client.start_stream()?;
-        self.shared.inputs[self.index]
-            .state
-            .set(Status::Running, label);
-        let mut last_check = Instant::now();
+        input.state.set(Status::Running, label);
 
         let result = loop {
-            if self.stop.load(Relaxed) {
+            if self.stop.load(Relaxed) || input.app.generation() != generation {
                 break Ok(());
             }
             // Un délai dépassé n'est pas une erreur : une appli silencieuse
@@ -123,27 +141,20 @@ impl CaptureWorker {
             if let Err(e) = drained {
                 break Err(e);
             }
-            if let Some(pid) = watched_pid
-                && last_check.elapsed() > RETRY_DELAY
-            {
-                last_check = Instant::now();
-                if !is_alive(pid) {
-                    break Err(EngineError::AppExited);
-                }
-            }
         };
         let _ = client.stop_stream();
         result
     }
 
-    /// Effets, vumètre, puis envoi vers chaque sortie. Sans allocation.
+    /// Compensation, effets, vumètre, puis envoi vers chaque sortie. Sans
+    /// allocation.
     fn process_block(&mut self, stereo: &mut [f32], mono: &mut [f32]) {
         let input = &self.shared.inputs[self.index];
 
-        if input.is_app {
+        if input.is_app() {
             // L'appli a été baissée dans le casque : on remonte d'autant ce qu'on capte.
             self.compensation
-                .set_target(1.0 / input.app_volume.load().max(MIN_APP_VOLUME));
+                .set_target(1.0 / input.app.volume.load().max(MIN_APP_VOLUME));
             if self.compensation.is_settled() {
                 let g = self.compensation.current();
                 if g != 1.0 {

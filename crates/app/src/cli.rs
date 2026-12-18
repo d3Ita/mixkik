@@ -106,11 +106,23 @@ pub fn list_devices() -> anyhow::Result<()> {
 }
 
 pub fn list_apps() -> anyhow::Result<()> {
-    println!("Applications avec une session audio ouverte :");
-    for app in devices::list_audio_apps()? {
-        println!("  - {app}");
+    println!("Applis qui sortent du son (chacune aura sa tranche dans mixkik) :");
+    for app in mixkik_engine::apps::detect()? {
+        let name = mixkik_engine::process::display_name(app.root, &app.exe);
+        let playing = if app.active { "joue" } else { "silencieuse" };
+        println!("  - {name:<28} {:<24} {playing}", app.exe);
     }
     Ok(())
+}
+
+fn truncate(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        text.to_string()
+    } else {
+        let mut t: String = text.chars().take(max - 1).collect();
+        t.push('…');
+        t
+    }
 }
 
 fn status_text(status: Status) -> &'static str {
@@ -145,7 +157,7 @@ pub fn headless(config_path: &std::path::Path, seconds: Option<u64>) -> anyhow::
     let start = Instant::now();
     loop {
         std::thread::sleep(Duration::from_secs(1));
-        for i in shared.inputs.iter() {
+        for i in shared.inputs.iter().filter(|i| i.is_present()) {
             let effects = if i.has_effects {
                 format!(
                     "  gate {}  compression {:4.1} dB",
@@ -160,8 +172,8 @@ pub fn headless(config_path: &std::path::Path, seconds: Option<u64>) -> anyhow::
                 String::new()
             };
             println!(
-                "  entrée {:<10} {:<10} {}{effects}  [{}]",
-                i.name,
+                "  entrée {:<22} {:<10} {}{effects}  [{}]",
+                truncate(&i.name(), 22),
                 status_text(i.state.status()),
                 level(max2(i.peak.take())),
                 i.state.detail()
@@ -169,7 +181,7 @@ pub fn headless(config_path: &std::path::Path, seconds: Option<u64>) -> anyhow::
         }
         for o in shared.outputs.iter() {
             println!(
-                "  sortie {:<10} {:<10} {}  coupures {}  [{}]",
+                "  sortie {:<22} {:<10} {}  coupures {}  [{}]",
                 o.name,
                 status_text(o.state.status()),
                 level(max2(o.peak.take())),

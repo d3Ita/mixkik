@@ -15,7 +15,7 @@ pub use mixkik_dsp::{CompressorParams, Eq3Params, GateParams, LimiterParams, Mic
 use serde::{Deserialize, Serialize};
 
 /// Version du format de fichier.
-pub const CONFIG_VERSION: u32 = 2;
+pub const CONFIG_VERSION: u32 = 3;
 /// Nom du fichier de réglages.
 pub const FILE_NAME: &str = "config.toml";
 
@@ -44,7 +44,11 @@ pub struct Config {
     pub general: General,
     /// Effets appliqués aux entrées marquées `effects = true` (le micro).
     pub mic_effects: MicChainParams,
+    /// Entrées périphériques (le micro…). Les applis, elles, sont détectées
+    /// toutes seules et n'ont pas besoin d'être déclarées.
     pub inputs: Vec<Input>,
+    /// Réglages retenus pour les applis que l'utilisateur a touchées.
+    pub apps: Vec<AppSettings>,
     pub outputs: Vec<Output>,
 }
 
@@ -82,10 +86,46 @@ pub enum Source {
     /// nom affiché par Windows, sans tenir compte des majuscules.
     /// `None` = périphérique d'enregistrement par défaut.
     Device { name: Option<String> },
-    /// Le son d'une ou plusieurs applications, capté directement (sans câble
-    /// virtuel) grâce à la capture par processus de Windows 10 2004+.
-    /// Le premier exécutable trouvé en cours d'exécution est utilisé.
+    /// Ancien format (versions 1 et 2) : applis déclarées à la main. Lu
+    /// seulement pour migrer vers [`AppSettings`].
     Apps { executables: Vec<String> },
+}
+
+/// Réglages retenus pour une appli détectée, repérée par son exécutable.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AppSettings {
+    /// Nom de l'exécutable, en minuscules (ex. `discord.exe`).
+    pub app: String,
+    pub gain_db: f32,
+    pub muted: bool,
+    #[serde(deserialize_with = "deserialize_sends")]
+    pub sends: Vec<Send>,
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self {
+            app: String::new(),
+            gain_db: 0.0,
+            muted: false,
+            sends: Vec::new(),
+        }
+    }
+}
+
+impl AppSettings {
+    /// Envoi vers la sortie `output_id`, s'il existe.
+    #[must_use]
+    pub fn send(&self, output_id: &str) -> Option<&Send> {
+        self.sends.iter().find(|s| s.output == output_id)
+    }
+}
+
+/// Clé d'une appli : son exécutable en minuscules.
+#[must_use]
+pub fn app_key(exe: &str) -> String {
+    exe.trim().to_lowercase()
 }
 
 /// Une tranche d'entrée du mixeur.
@@ -217,42 +257,19 @@ pub const OUTPUT_STREAM: &str = "stream";
 
 impl Default for Config {
     fn default() -> Self {
-        let apps = |name: &str, exes: &[&str], sends: &[&str]| Input {
-            name: name.into(),
-            source: Source::Apps {
-                executables: exes.iter().map(|s| (*s).into()).collect(),
-            },
-            sends: sends.iter().map(|s| Send::on(s)).collect(),
-            ..Input::default()
-        };
         let mut config = Self {
             version: CONFIG_VERSION,
             general: General::default(),
             mic_effects: MicChainParams::default(),
-            inputs: vec![
-                Input {
-                    name: "Micro".into(),
-                    source: Source::Device {
-                        name: Some("fifine".into()),
-                    },
-                    effects: true,
-                    sends: vec![Send::on(OUTPUT_STREAM)],
-                    ..Input::default()
-                },
-                apps(
-                    "Jeu",
-                    &["cod.exe", "Warframe.x64.exe", "RocketLeague.exe"],
-                    &[OUTPUT_HEADPHONES, OUTPUT_STREAM],
-                ),
-                apps(
-                    "Discord",
-                    &["Discord.exe"],
-                    &[OUTPUT_HEADPHONES, OUTPUT_STREAM],
-                ),
-                // Spotify n'est pas envoyé au stream par défaut : OBS le capte
-                // déjà seul sur la piste 1 (pas dans la VOD, à cause des DMCA).
-                apps("Spotify", &["Spotify.exe"], &[OUTPUT_HEADPHONES]),
-            ],
+            inputs: vec![Input {
+                name: "Micro".into(),
+                // Le micro choisi dans Windows ; modifiable dans Réglages.
+                source: Source::Device { name: None },
+                effects: true,
+                sends: vec![Send::on(OUTPUT_STREAM)],
+                ..Input::default()
+            }],
+            apps: Vec::new(),
             outputs: vec![
                 Output {
                     id: OUTPUT_HEADPHONES.into(),
@@ -280,6 +297,9 @@ impl Config {
         let mut config: Config = toml::from_str(text)?;
         if config.version < 2 {
             config.migrate_v1();
+        }
+        if config.version < 3 {
+            config.migrate_v2();
         }
         config.sanitize();
         Ok(config)
@@ -309,6 +329,65 @@ impl Config {
                 i.sends.push(Send::on(&monitor));
             }
         }
+    }
+
+    /// Format 2 : applis déclarées comme entrées. Elles sont maintenant
+    /// détectées seules ; on garde leurs réglages, exécutable par exécutable.
+    fn migrate_v2(&mut self) {
+        for input in &self.inputs {
+            if let Source::Apps { executables } = &input.source {
+                for exe in executables {
+                    self.apps.push(AppSettings {
+                        app: app_key(exe),
+                        gain_db: input.gain_db,
+                        muted: input.muted,
+                        sends: input.sends.clone(),
+                    });
+                }
+            }
+        }
+        self.inputs.retain(|i| !i.is_app());
+    }
+
+    /// Réglages d'une appli : ceux retenus, sinon ceux d'une appli jamais
+    /// touchée (audible dans le casque comme d'habitude, rien vers les
+    /// autres sorties tant que l'utilisateur ne l'a pas décidé).
+    #[must_use]
+    pub fn app_settings(&self, key: &str) -> AppSettings {
+        self.apps
+            .iter()
+            .find(|a| a.app == key)
+            .cloned()
+            .unwrap_or_else(|| self.new_app(key))
+    }
+
+    fn new_app(&self, key: &str) -> AppSettings {
+        AppSettings {
+            app: key.into(),
+            sends: self
+                .outputs
+                .iter()
+                .map(|o| Send {
+                    output: o.id.clone(),
+                    enabled: o.monitor,
+                    gain_db: 0.0,
+                })
+                .collect(),
+            ..AppSettings::default()
+        }
+    }
+
+    /// Retient les réglages d'une appli (remplace les précédents).
+    pub fn remember_app(&mut self, settings: AppSettings) {
+        match self.apps.iter_mut().find(|a| a.app == settings.app) {
+            Some(a) => *a = settings,
+            None => self.apps.push(settings),
+        }
+    }
+
+    /// Oublie une appli : elle reprendra les réglages de départ.
+    pub fn forget_app(&mut self, key: &str) {
+        self.apps.retain(|a| a.app != key);
     }
 
     /// Ramène toutes les valeurs dans des limites raisonnables et répare les
@@ -362,24 +441,21 @@ impl Config {
             o.monitor &= !has_monitor;
             has_monitor |= o.monitor;
         }
-        // Un envoi par sortie, dans l'ordre des sorties.
+        self.inputs.retain(|i| !i.is_app());
         for i in &mut self.inputs {
             i.gain_db = clamp(i.gain_db, -60.0, 12.0, 0.0);
-            let old = std::mem::take(&mut i.sends);
-            i.sends = self
-                .outputs
-                .iter()
-                .map(|o| {
-                    let mut send = old
-                        .iter()
-                        .find(|s| s.output == o.id)
-                        .cloned()
-                        .unwrap_or_default();
-                    send.output.clone_from(&o.id);
-                    send.gain_db = clamp(send.gain_db, -60.0, 12.0, 0.0);
-                    send
-                })
-                .collect();
+            i.sends = normalize_sends(&self.outputs, &i.sends);
+        }
+        let mut seen = Vec::new();
+        self.apps.retain_mut(|a| {
+            a.app = app_key(&a.app);
+            let new = !a.app.is_empty() && !seen.contains(&a.app);
+            seen.push(a.app.clone());
+            new
+        });
+        for a in &mut self.apps {
+            a.gain_db = clamp(a.gain_db, -60.0, 12.0, 0.0);
+            a.sends = normalize_sends(&self.outputs, &a.sends);
         }
     }
 
@@ -436,6 +512,24 @@ impl Config {
     }
 }
 
+/// Un envoi par sortie, dans l'ordre des sorties ; les envois vers une
+/// sortie inconnue disparaissent.
+fn normalize_sends(outputs: &[Output], old: &[Send]) -> Vec<Send> {
+    outputs
+        .iter()
+        .map(|o| {
+            let mut send = old
+                .iter()
+                .find(|s| s.output == o.id)
+                .cloned()
+                .unwrap_or_default();
+            send.output.clone_from(&o.id);
+            send.gain_db = clamp(send.gain_db, -60.0, 12.0, 0.0);
+            send
+        })
+        .collect()
+}
+
 /// Borne une valeur ; une valeur non numérique (NaN) prend la valeur par défaut.
 fn clamp(v: f32, min: f32, max: f32, default: f32) -> f32 {
     if v.is_nan() {
@@ -466,12 +560,39 @@ mod tests {
     }
 
     #[test]
-    fn spotify_not_sent_to_stream_by_default() {
+    fn nothing_prefilled_by_default() {
         let c = Config::default();
-        let spotify = c.inputs.iter().find(|i| i.name == "Spotify").unwrap();
-        assert!(!Config::sends_to(spotify, OUTPUT_STREAM));
-        let mic = c.inputs.iter().find(|i| i.effects).unwrap();
+        assert!(c.apps.is_empty(), "aucune appli préréglée");
+        assert_eq!(c.inputs.len(), 1);
+        let mic = &c.inputs[0];
+        assert_eq!(
+            mic.source,
+            Source::Device { name: None },
+            "micro de Windows"
+        );
         assert!(Config::sends_to(mic, OUTPUT_STREAM));
+        assert_eq!(c.outputs.iter().filter(|o| o.monitor).count(), 1);
+    }
+
+    #[test]
+    fn new_app_plays_in_headphones_only() {
+        let c = Config::default();
+        let a = c.app_settings("spotify.exe");
+        assert!(a.send(OUTPUT_HEADPHONES).unwrap().enabled);
+        assert!(!a.send(OUTPUT_STREAM).unwrap().enabled);
+    }
+
+    #[test]
+    fn remembered_app_settings_are_kept() {
+        let mut c = Config::default();
+        let mut a = c.app_settings("discord.exe");
+        a.gain_db = -6.0;
+        a.sends[1].enabled = true;
+        c.remember_app(a.clone());
+        let back = Config::from_toml(&c.to_toml().unwrap()).unwrap();
+        assert_eq!(back.app_settings("discord.exe"), a);
+        c.forget_app("discord.exe");
+        assert!(c.apps.is_empty());
     }
 
     #[test]
@@ -545,25 +666,32 @@ mod tests {
     }
 
     #[test]
-    fn sends_accept_tables_with_integer_levels() {
+    fn migrates_version_2_apps_to_remembered_settings() {
         let text = r#"
             version = 2
             [[inputs]]
-            name = "Tone"
+            name = "Micro"
+            effects = true
+            sends = ["stream"]
+            source = { type = "device", name = "fifine" }
+            [[inputs]]
+            name = "Jeu"
+            gain_db = -3
             sends = [{ output = "casque", enabled = true, gain_db = -20 }, "stream"]
-            source = { type = "apps", executables = ["tone.exe"] }
+            source = { type = "apps", executables = ["cod.exe", "Warframe.x64.exe"] }
             [[outputs]]
             id = "casque"
-            name = "Casque"
             monitor = true
             [[outputs]]
             id = "stream"
-            name = "Stream"
         "#;
-        let config = Config::from_toml(text).unwrap();
-        let input = &config.inputs[0];
-        assert_eq!(input.send("casque").unwrap().gain_db, -20.0);
-        assert!(input.send("stream").unwrap().enabled);
+        let c = Config::from_toml(text).unwrap();
+        assert_eq!(c.inputs.len(), 1, "seul le micro reste une entrée");
+        assert_eq!(c.apps.len(), 2);
+        let wf = c.app_settings("warframe.x64.exe");
+        assert_eq!(wf.gain_db, -3.0);
+        assert_eq!(wf.send("casque").unwrap().gain_db, -20.0);
+        assert!(wf.send("stream").unwrap().enabled);
     }
 
     #[test]
@@ -582,37 +710,9 @@ mod tests {
         let c = Config::from_toml(text).unwrap();
         assert_eq!(c.version, CONFIG_VERSION);
         assert!(c.outputs[0].monitor);
-        assert!(
-            Config::sends_to(&c.inputs[0], "casque"),
-            "l'appli reste audible"
-        );
-        assert!(Config::sends_to(&c.inputs[0], "stream"));
-    }
-
-    #[test]
-    fn apps_play_in_headphones_by_default() {
-        let c = Config::default();
-        let discord = c.inputs.iter().find(|i| i.name == "Discord").unwrap();
-        assert!(discord.is_app());
-        assert!(Config::sends_to(discord, OUTPUT_HEADPHONES));
-        assert!(Config::sends_to(discord, OUTPUT_STREAM));
-        assert_eq!(c.outputs.iter().filter(|o| o.monitor).count(), 1);
-    }
-
-    #[test]
-    fn app_source_parses() {
-        let text = r#"
-            [[inputs]]
-            name = "Jeu"
-            source = { type = "apps", executables = ["cod.exe"] }
-        "#;
-        let c = Config::from_toml(text).unwrap();
-        assert_eq!(
-            c.inputs[0].source,
-            Source::Apps {
-                executables: vec!["cod.exe".into()]
-            }
-        );
+        let d = c.app_settings("discord.exe");
+        assert!(d.send("casque").unwrap().enabled, "l'appli reste audible");
+        assert!(d.send("stream").unwrap().enabled);
     }
 
     #[test]

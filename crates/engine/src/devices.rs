@@ -83,36 +83,6 @@ pub(crate) fn find_device(
     Ok((devices.swap_remove(index), chosen))
 }
 
-/// Exécutables qui ont actuellement une session audio ouverte (sur n'importe
-/// quelle sortie). Pratique pour trouver le nom exact du jeu à capter.
-pub fn list_audio_apps() -> Result<Vec<String>, EngineError> {
-    init_com();
-    let enumerator = DeviceEnumerator::new()?;
-    let processes = crate::process::list_processes();
-    let mut apps = Vec::new();
-    for device in &enumerator.get_device_collection(Direction::Render)? {
-        let Ok(manager) = device?.get_iaudiosessionmanager() else {
-            continue;
-        };
-        let sessions = manager.get_audiosessionenumerator()?;
-        for i in 0..sessions.get_count()? {
-            let Ok(pid) = sessions.get_session(i).and_then(|s| s.get_process_id()) else {
-                continue;
-            };
-            if pid == 0 {
-                continue; // sons système
-            }
-            if let Some(p) = processes.iter().find(|p| p.pid == pid)
-                && !apps.contains(&p.exe)
-            {
-                apps.push(p.exe.clone());
-            }
-        }
-    }
-    apps.sort_by_key(|a| a.to_lowercase());
-    Ok(apps)
-}
-
 #[cfg(test)]
 mod tests {
     use super::match_name;

@@ -1,7 +1,7 @@
 //! État partagé entre les threads audio et l'interface, uniquement par atomiques.
 
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering::Relaxed, Ordering::SeqCst};
 
 /// Un `f32` atomique (stocké sous forme de bits dans un `AtomicU32`).
 #[derive(Debug, Default)]
@@ -113,10 +113,63 @@ pub struct SendShared {
     pub gain: AtomicF32,
 }
 
-/// Une entrée du mixeur.
+/// Nature d'une entrée.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InputKind {
+    /// Périphérique d'enregistrement (micro…), déclaré dans les réglages.
+    Device,
+    /// Emplacement pour une appli détectée automatiquement.
+    App,
+}
+
+/// Partie propre aux emplacements d'applis.
+#[derive(Debug, Default)]
+pub struct AppSlot {
+    /// Processus racine de l'appli captée ; 0 = emplacement libre.
+    pid: AtomicU32,
+    /// Augmente à chaque changement d'appli dans l'emplacement : les
+    /// threads audio repartent alors de zéro.
+    generation: AtomicU32,
+    /// Exécutable en minuscules (clé des réglages retenus).
+    key: Mutex<String>,
+    /// Vrai si l'appli joue du son en ce moment.
+    pub active: AtomicBool,
+    /// Volume Windows actuellement appliqué (0 → 1). La capture est
+    /// multipliée par son inverse pour que le stream n'en dépende pas.
+    pub volume: AtomicF32,
+    /// Nombre de sessions audio Windows pilotées.
+    pub sessions: AtomicU32,
+}
+
+impl AppSlot {
+    #[must_use]
+    pub fn pid(&self) -> u32 {
+        self.pid.load(SeqCst)
+    }
+    #[must_use]
+    pub fn generation(&self) -> u32 {
+        self.generation.load(SeqCst)
+    }
+    #[must_use]
+    pub fn key(&self) -> String {
+        self.key.lock().map(|k| k.clone()).unwrap_or_default()
+    }
+    /// Place une appli dans l'emplacement (ou le libère avec `pid = 0`).
+    pub(crate) fn assign(&self, pid: u32, key: &str) {
+        if let Ok(mut k) = self.key.lock() {
+            key.clone_into(&mut k);
+        }
+        self.pid.store(pid, SeqCst);
+        self.generation.fetch_add(1, SeqCst);
+    }
+}
+
+/// Une entrée du mixeur : un périphérique, ou un emplacement d'appli.
 #[derive(Debug)]
 pub struct InputShared {
-    pub name: String,
+    pub kind: InputKind,
+    /// Nom affiché ; jamais lu par les threads audio.
+    name: Mutex<String>,
     /// Gain linéaire du fader.
     pub gain: AtomicF32,
     pub muted: AtomicBool,
@@ -132,17 +185,53 @@ pub struct InputShared {
     /// Pour l'entrée micro : réduction de gain du compresseur (dB).
     pub reduction_db: AtomicF32,
     pub has_effects: bool,
-    /// Entrée qui capte des applis (et non un périphérique).
-    pub is_app: bool,
-    /// Pour une appli : volume Windows actuellement appliqué (0 → 1). La
-    /// capture est multipliée par son inverse pour que le stream n'en
-    /// dépende pas.
-    pub app_volume: AtomicF32,
-    /// Pour une appli : nombre de sessions audio Windows pilotées.
-    pub app_sessions: AtomicU32,
+    /// Pour un emplacement d'appli.
+    pub app: AppSlot,
 }
 
 impl InputShared {
+    pub(crate) fn new(kind: InputKind, name: &str, sends: Box<[SendShared]>) -> Self {
+        Self {
+            kind,
+            name: Mutex::new(name.into()),
+            gain: AtomicF32::new(1.0),
+            muted: AtomicBool::new(false),
+            sends,
+            peak: StereoPeak::default(),
+            state: StatusCell::default(),
+            overflows: AtomicU32::new(0),
+            gate_open: AtomicBool::new(false),
+            reduction_db: AtomicF32::default(),
+            has_effects: false,
+            app: AppSlot {
+                volume: AtomicF32::new(1.0),
+                ..AppSlot::default()
+            },
+        }
+    }
+
+    #[must_use]
+    pub fn is_app(&self) -> bool {
+        self.kind == InputKind::App
+    }
+
+    /// Vrai pour un périphérique, ou un emplacement occupé par une appli.
+    #[must_use]
+    pub fn is_present(&self) -> bool {
+        !self.is_app() || self.app.pid() != 0
+    }
+
+    #[must_use]
+    pub fn name(&self) -> String {
+        self.name.lock().map(|n| n.clone()).unwrap_or_default()
+    }
+
+    pub(crate) fn set_name(&self, name: &str) {
+        if let Ok(mut n) = self.name.lock() {
+            name.clone_into(&mut n);
+        }
+    }
+
     /// Gain effectif de l'envoi vers la sortie `output` (0 = coupé).
     #[inline]
     #[must_use]

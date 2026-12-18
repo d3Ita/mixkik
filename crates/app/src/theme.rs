@@ -32,6 +32,37 @@ pub fn input_accent(index: usize) -> Color32 {
     INPUT_ACCENTS[index % INPUT_ACCENTS.len()]
 }
 
+/// Couleur d'une appli, toujours la même pour un même exécutable.
+#[must_use]
+pub fn app_accent(key: &str) -> Color32 {
+    // FNV-1a : petit hachage stable d'une version à l'autre.
+    let hash = key.bytes().fold(0x811c_9dc5_u32, |h, b| {
+        (h ^ u32::from(b)).wrapping_mul(0x0100_0193)
+    });
+    // Mélange final (murmur3) : des noms proches donnent des couleurs éloignées.
+    let mut h = hash ^ (hash >> 16);
+    h = h.wrapping_mul(0x85eb_ca6b);
+    h ^= h >> 13;
+    h = h.wrapping_mul(0xc2b2_ae35);
+    h ^= h >> 16;
+    APP_ACCENTS[h as usize % APP_ACCENTS.len()]
+}
+
+const APP_ACCENTS: [Color32; 12] = [
+    Color32::from_rgb(0x27, 0xae, 0x60),
+    Color32::from_rgb(0x8e, 0x7c, 0xc3),
+    Color32::from_rgb(0x16, 0xa0, 0x85),
+    Color32::from_rgb(0xd9, 0x4f, 0x8a),
+    Color32::from_rgb(0xc0, 0x9b, 0x3a),
+    Color32::from_rgb(0x5d, 0xad, 0xe2),
+    Color32::from_rgb(0xe0, 0x6c, 0x4f),
+    Color32::from_rgb(0x9b, 0xc5, 0x3d),
+    Color32::from_rgb(0xe6, 0x7e, 0x22),
+    Color32::from_rgb(0x3d, 0x8b, 0xc5),
+    Color32::from_rgb(0xb0, 0x6a, 0xd0),
+    Color32::from_rgb(0x2f, 0xc4, 0xb2),
+];
+
 #[must_use]
 pub fn output_accent(monitor: bool) -> Color32 {
     if monitor {

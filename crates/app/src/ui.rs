@@ -9,9 +9,9 @@ use eframe::egui::{
     self, Align, Color32, ComboBox, CornerRadius, Layout, RichText, Sense, Slider, Stroke, Vec2,
     ViewportCommand,
 };
-use mixkik_config::{Config, Input, MicChainParams, Output, Send, Source};
+use mixkik_config::{Config, Input, MicChainParams, Output, Send};
 use mixkik_dsp::{Eq3, Eq3Params};
-use mixkik_engine::devices::{DeviceDirection, list_audio_apps, list_devices};
+use mixkik_engine::devices::{DeviceDirection, list_devices};
 use mixkik_engine::{Engine, EngineShared, Status};
 
 use crate::meter::MeterState;
@@ -87,38 +87,16 @@ enum View {
 /// Brouillon des réglages, appliqué d'un coup avec « Appliquer ».
 struct Draft {
     config: Config,
-    /// Texte des listes d'exécutables, une case par entrée.
-    apps_text: Vec<String>,
 }
 
 impl Draft {
     fn new(config: &Config) -> Self {
-        let apps_text = config
-            .inputs
-            .iter()
-            .map(|i| match &i.source {
-                Source::Apps { executables } => executables.join(", "),
-                Source::Device { .. } => String::new(),
-            })
-            .collect();
         Self {
             config: config.clone(),
-            apps_text,
         }
     }
 
-    /// Recopie le texte des listes d'exécutables dans la configuration.
     fn finish(&mut self) -> Config {
-        for (input, text) in self.config.inputs.iter_mut().zip(&self.apps_text) {
-            if let Source::Apps { executables } = &mut input.source {
-                *executables = text
-                    .split([',', ';'])
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(String::from)
-                    .collect();
-            }
-        }
         let mut config = self.config.clone();
         config.sanitize();
         config
@@ -129,7 +107,6 @@ impl Draft {
 struct DeviceLists {
     capture: Vec<String>,
     render: Vec<String>,
-    apps: Vec<String>,
     error: Option<String>,
 }
 
@@ -145,7 +122,6 @@ impl DeviceLists {
             (Ok(capture), Ok(render)) => Self {
                 capture,
                 render,
-                apps: list_audio_apps().unwrap_or_default(),
                 error: None,
             },
             (Err(e), _) | (_, Err(e)) => Self {
@@ -221,9 +197,10 @@ impl MixkikApp {
         if let Some(engine) = self.engine.take() {
             engine.stop();
         }
-        self.engine = Some(Engine::start(&self.config));
-        self.input_meters = vec![Meters::default(); self.config.inputs.len()];
+        let engine = Engine::start(&self.config);
+        self.input_meters = vec![Meters::default(); engine.shared().inputs.len()];
         self.output_meters = vec![Meters::default(); self.config.outputs.len()];
+        self.engine = Some(engine);
     }
 
     fn mark_dirty(&mut self) {
@@ -314,32 +291,57 @@ impl MixkikApp {
         let sends = self.config.outputs.len() as f32 * 26.0;
         self.fader_height = (ui.available_height() - STRIP_CHROME - sends)
             .clamp(*FADER_HEIGHT.start(), *FADER_HEIGHT.end());
-        egui::ScrollArea::both().show(ui, |ui| {
-            ui.horizontal_top(|ui| {
-                ui.spacing_mut().item_spacing.x = 8.0;
-                for index in 0..self.config.inputs.len() {
-                    open_effects |= self.input_strip(ui, &shared, index);
-                }
-                ui.add_space(4.0);
-                let (rect, _) = ui.allocate_exact_size(
-                    egui::vec2(2.0, self.fader_height + 200.0),
-                    Sense::hover(),
-                );
-                ui.painter().rect_filled(rect, 1.0, theme::STRIP_BORDER);
-                ui.add_space(4.0);
-                for index in 0..self.config.outputs.len() {
-                    self.output_strip(ui, &shared, index);
-                }
+        // Les sorties restent fixées à droite ; les entrées défilent si
+        // beaucoup d'applis sortent du son en même temps.
+        let outputs_width = self.config.outputs.len() as f32 * (STRIP_WIDTH + 8.0) + 14.0;
+        let inputs_width = (ui.available_width() - outputs_width).max(STRIP_WIDTH + 8.0);
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            ui.allocate_ui(egui::vec2(inputs_width, ui.available_height()), |ui| {
+                egui::ScrollArea::both()
+                    .id_salt("entrees")
+                    .auto_shrink([false, false])
+                    .scroll_bar_visibility(
+                        egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded,
+                    )
+                    .show(ui, |ui| {
+                        ui.horizontal_top(|ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            let mut apps = 0;
+                            for (index, input) in shared.inputs.iter().enumerate() {
+                                if input.is_present() {
+                                    apps += usize::from(input.is_app());
+                                    open_effects |= self.input_strip(ui, &shared, index);
+                                }
+                            }
+                            if apps == 0 {
+                                no_apps_hint(ui, self.fader_height);
+                            }
+                        });
+                    });
             });
+            let (rect, _) =
+                ui.allocate_exact_size(egui::vec2(2.0, self.fader_height + 200.0), Sense::hover());
+            ui.painter().rect_filled(rect, 1.0, theme::STRIP_BORDER);
+            egui::ScrollArea::vertical()
+                .id_salt("sorties")
+                .show(ui, |ui| {
+                    ui.horizontal_top(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        for index in 0..self.config.outputs.len() {
+                            self.output_strip(ui, &shared, index);
+                        }
+                    });
+                });
         });
         if open_effects {
             self.view = View::Effects;
         }
     }
 
-    /// Dessine une tranche d'entrée. Renvoie vrai si on a cliqué sur « FX ».
+    /// Dessine une tranche d'entrée (micro ou appli détectée). Renvoie vrai
+    /// si on a cliqué sur « EFFETS ».
     fn input_strip(&mut self, ui: &mut egui::Ui, shared: &EngineShared, index: usize) -> bool {
-        let accent = theme::input_accent(index);
         let outputs: Vec<(String, String, bool)> = self
             .config
             .outputs
@@ -349,34 +351,67 @@ impl MixkikApp {
         let live = &shared.inputs[index];
         let meters = self.input_meters[index].clone();
         let height = self.fader_height;
+        let is_app = live.is_app();
+
+        // Copie de travail des réglages de la tranche, réécrite si modifiée.
+        let mut app_settings = None;
+        let (name, effects, accent, mut gain_db, mut muted, mut sends) = if is_app {
+            let key = live.app.key();
+            let settings = self.config.app_settings(&key);
+            let model = (
+                live.name(),
+                false,
+                theme::app_accent(&key),
+                settings.gain_db,
+                settings.muted,
+                settings.sends.clone(),
+            );
+            app_settings = Some(settings);
+            model
+        } else {
+            let input = &self.config.inputs[index];
+            (
+                input.name.clone(),
+                input.effects,
+                theme::input_accent(index),
+                input.gain_db,
+                input.muted,
+                input.sends.clone(),
+            )
+        };
         let engine = &self.engine;
-        let input = &mut self.config.inputs[index];
-        let is_app = input.is_app();
         let mut changed = false;
         let mut open_effects = false;
 
         widgets::strip_frame(ui, STRIP_WIDTH, |ui| {
             widgets::color_band(ui, accent);
-            ui.label(RichText::new(&input.name).strong().size(15.0));
-            let kind = if input.effects {
-                "MICRO"
-            } else if is_app {
-                "APPLI"
+            ui.add(egui::Label::new(RichText::new(&name).strong().size(15.0)).truncate())
+                .on_hover_text(&name);
+            if is_app {
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(live.app.key().to_uppercase())
+                            .small()
+                            .color(theme::TEXT_FAINT),
+                    )
+                    .truncate(),
+                );
+                app_status_line(ui, live);
             } else {
-                "ENTRÉE"
-            };
-            ui.label(RichText::new(kind).small().color(theme::TEXT_FAINT));
-            status_line(ui, live.state.status(), &live.state.detail());
+                let kind = if effects { "MICRO" } else { "ENTRÉE" };
+                ui.label(RichText::new(kind).small().color(theme::TEXT_FAINT));
+                status_line(ui, live.state.status(), &live.state.detail());
+            }
 
-            fader_block(ui, &meters, input.muted, height, |ui| {
-                let r = widgets::fader(ui, &mut input.gain_db, height, accent, taper::MAX_DB);
+            fader_block(ui, &meters, muted, height, |ui| {
+                let r = widgets::fader(ui, &mut gain_db, height, accent, taper::MAX_DB);
                 if r.changed() {
-                    with_engine(engine, |e| e.set_input_gain_db(index, input.gain_db));
+                    with_engine(engine, |e| e.set_input_gain_db(index, gain_db));
                     changed = true;
                 }
             });
             ui.label(
-                RichText::new(widgets::db_text(input.gain_db))
+                RichText::new(widgets::db_text(gain_db))
                     .monospace()
                     .color(theme::TEXT_DIM),
             );
@@ -384,17 +419,13 @@ impl MixkikApp {
             let inner = ui.available_width();
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
-                let mute_width = if input.effects {
-                    (inner - 4.0) / 2.0
-                } else {
-                    inner
-                };
-                if widgets::pill(ui, "MUET", input.muted, theme::RED, mute_width).clicked() {
-                    input.muted = !input.muted;
-                    with_engine(engine, |e| e.set_input_muted(index, input.muted));
+                let mute_width = if effects { (inner - 4.0) / 2.0 } else { inner };
+                if widgets::pill(ui, "MUET", muted, theme::RED, mute_width).clicked() {
+                    muted = !muted;
+                    with_engine(engine, |e| e.set_input_muted(index, muted));
                     changed = true;
                 }
-                if input.effects
+                if effects
                     && widgets::pill(ui, "EFFETS", false, accent, mute_width)
                         .on_hover_text("Régler gate, égaliseur, compresseur, limiteur")
                         .clicked()
@@ -425,7 +456,7 @@ impl MixkikApp {
             ui.add_space(4.0);
             ui.label(RichText::new("ENVOIS").small().color(theme::TEXT_FAINT));
             for (o, (id, name, monitor)) in outputs.iter().enumerate() {
-                let Some(send) = input.sends.iter_mut().find(|s| s.output == *id) else {
+                let Some(send) = sends.iter_mut().find(|s| s.output == *id) else {
                     continue;
                 };
                 let max_db = if is_app && *monitor {
@@ -435,18 +466,24 @@ impl MixkikApp {
                 };
                 changed |= send_row(ui, engine, index, o, send, name, accent, max_db);
             }
-            if is_app && live.state.status() == Status::Running {
-                let n = live.app_sessions.load(Relaxed);
-                if n == 0 {
-                    ui.label(
-                        RichText::new("pas encore de son")
-                            .small()
-                            .color(theme::TEXT_FAINT),
-                    );
+        });
+
+        if changed {
+            match app_settings {
+                Some(mut settings) => {
+                    settings.gain_db = gain_db;
+                    settings.muted = muted;
+                    settings.sends = sends;
+                    with_engine(&self.engine, |e| e.remember_app(&settings));
+                    self.config.remember_app(settings);
+                }
+                None => {
+                    let input = &mut self.config.inputs[index];
+                    input.gain_db = gain_db;
+                    input.muted = muted;
+                    input.sends = sends;
                 }
             }
-        });
-        if changed {
             self.mark_dirty();
         }
         open_effects
@@ -623,6 +660,9 @@ impl MixkikApp {
             card(ui, "Sorties", None, |ui| {
                 outputs_editor(ui, &mut draft.config.outputs, devices);
             });
+            card(ui, "Applis retenues", None, |ui| {
+                remembered_apps(ui, &mut draft.config);
+            });
             card(ui, "Général", None, |ui| {
                 let g = &mut draft.config.general;
                 ui.checkbox(&mut g.start_with_windows, "Lancer mixkik avec Windows");
@@ -784,6 +824,51 @@ fn status_line(ui: &mut egui::Ui, status: Status, detail: &str) {
     });
 }
 
+/// Statut d'une appli : joue, silencieuse, ou en cours de connexion.
+fn app_status_line(ui: &mut egui::Ui, live: &mixkik_engine::InputShared) {
+    let (color, text) = match live.state.status() {
+        Status::Running if live.app.active.load(Relaxed) => (theme::GREEN, "joue"),
+        Status::Running => (theme::TEXT_FAINT, "silencieuse"),
+        Status::Waiting => (theme::ORANGE, "connexion…"),
+        Status::Error => (theme::RED, "erreur"),
+        Status::Stopped => (theme::TEXT_FAINT, "arrêtée"),
+    };
+    ui.horizontal(|ui| {
+        widgets::led(ui, color);
+        ui.label(RichText::new(text).small().color(theme::TEXT_DIM));
+    })
+    .response
+    .on_hover_text(live.state.detail());
+}
+
+/// Encadré affiché quand aucune appli ne sort de son.
+fn no_apps_hint(ui: &mut egui::Ui, fader_height: f32) {
+    egui::Frame::new()
+        .stroke(Stroke::new(1.0, theme::STRIP_BORDER))
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(12)
+        .show(ui, |ui| {
+            ui.set_width(STRIP_WIDTH * 1.4);
+            ui.set_min_height(fader_height + 150.0);
+            ui.vertical_centered(|ui| {
+                ui.add_space(fader_height / 2.0);
+                ui.label(
+                    RichText::new("Aucune appli")
+                        .strong()
+                        .color(theme::TEXT_DIM),
+                );
+                ui.label(
+                    RichText::new(
+                        "Lance un jeu, Discord, de la musique… Chaque appli qui sort \
+                         du son apparaît ici toute seule.",
+                    )
+                    .small()
+                    .color(theme::TEXT_FAINT),
+                );
+            });
+        });
+}
+
 /// Fader + vumètre stéréo, centrés dans la tranche.
 fn fader_block(
     ui: &mut egui::Ui,
@@ -851,36 +936,25 @@ fn send_row(
 // ------------------------------------------------------ Éditeurs de réglages
 
 fn inputs_editor(ui: &mut egui::Ui, draft: &mut Draft, devices: &DeviceLists) {
+    ui.label(
+        RichText::new(
+            "Les applis n'ont pas besoin d'être ajoutées : chacune apparaît toute \
+             seule dans le mixeur dès qu'elle sort du son.",
+        )
+        .small()
+        .color(theme::TEXT_FAINT),
+    );
+    ui.end_row();
     let mut remove = None;
     let count = draft.config.inputs.len();
-    let rows = draft
-        .config
-        .inputs
-        .iter_mut()
-        .zip(draft.apps_text.iter_mut())
-        .enumerate();
-    for (i, (input, apps_text)) in rows {
+    for (i, input) in draft.config.inputs.iter_mut().enumerate() {
         ui.horizontal(|ui| {
             widgets::led(ui, theme::input_accent(i));
             ui.add(egui::TextEdit::singleline(&mut input.name).desired_width(130.0));
-            match &mut input.source {
-                Source::Device { name } => {
-                    device_combo(ui, ("in", i), name, &devices.capture);
-                    ui.checkbox(&mut input.effects, "effets micro");
-                }
-                Source::Apps { .. } => {
-                    ui.label("Applis :");
-                    ui.add(
-                        egui::TextEdit::singleline(apps_text)
-                            .desired_width(320.0)
-                            .hint_text("Spotify.exe, Discord.exe…"),
-                    )
-                    .on_hover_text(
-                        "Noms des exécutables, séparés par des virgules. \
-                         Le premier lancé est capté.",
-                    );
-                }
+            if let mixkik_config::Source::Device { name } = &mut input.source {
+                device_combo(ui, ("in", i), name, &devices.capture);
             }
+            ui.checkbox(&mut input.effects, "effets micro");
             if count > 1 && ui.small_button("Supprimer").clicked() {
                 remove = Some(i);
             }
@@ -889,38 +963,61 @@ fn inputs_editor(ui: &mut egui::Ui, draft: &mut Draft, devices: &DeviceLists) {
     }
     if let Some(i) = remove {
         draft.config.inputs.remove(i);
-        draft.apps_text.remove(i);
     }
-    ui.horizontal(|ui| {
-        if ui.button("+ Entrée appli").clicked() {
-            draft.config.inputs.push(Input {
-                name: "Appli".into(),
-                source: Source::Apps {
-                    executables: Vec::new(),
-                },
-                ..Input::default()
-            });
-            draft.apps_text.push(String::new());
-        }
-        if ui.button("+ Entrée micro / périphérique").clicked() {
-            draft.config.inputs.push(Input {
-                name: "Périphérique".into(),
-                ..Input::default()
-            });
-            draft.apps_text.push(String::new());
-        }
-    });
+    if ui.button("+ Entrée micro / périphérique").clicked() {
+        draft.config.inputs.push(Input {
+            name: "Périphérique".into(),
+            ..Input::default()
+        });
+    }
     ui.end_row();
-    if !devices.apps.is_empty() {
+}
+
+/// Applis dont l'utilisateur a changé les réglages, avec un bouton pour les
+/// oublier.
+fn remembered_apps(ui: &mut egui::Ui, config: &mut Config) {
+    if config.apps.is_empty() {
         ui.label(
-            RichText::new(format!(
-                "Applis qui ont du son ouvert en ce moment : {}",
-                devices.apps.join(", ")
-            ))
+            RichText::new(
+                "Aucune pour l'instant. Dès que tu règles une appli dans le mixeur, \
+                 mixkik s'en souvient pour la prochaine fois.",
+            )
             .small()
             .color(theme::TEXT_FAINT),
         );
         ui.end_row();
+        return;
+    }
+    let mut forget = None;
+    for app in &config.apps {
+        ui.horizontal(|ui| {
+            widgets::led(ui, theme::app_accent(&app.app));
+            ui.label(&app.app);
+            let to: Vec<&str> = app
+                .sends
+                .iter()
+                .filter(|s| s.enabled)
+                .filter_map(|s| config.outputs.iter().find(|o| o.id == s.output))
+                .map(|o| o.name.as_str())
+                .collect();
+            let to = if to.is_empty() {
+                "nulle part".to_string()
+            } else {
+                to.join(", ")
+            };
+            ui.label(
+                RichText::new(format!("{} · vers {to}", widgets::db_text(app.gain_db)))
+                    .small()
+                    .color(theme::TEXT_DIM),
+            );
+            if ui.small_button("Oublier").clicked() {
+                forget = Some(app.app.clone());
+            }
+        });
+        ui.end_row();
+    }
+    if let Some(key) = forget {
+        config.forget_app(&key);
     }
 }
 
