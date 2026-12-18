@@ -1,15 +1,14 @@
 //! Thread de contrôle (pas temps réel).
 //!
-//! * Chaque seconde, il liste les applis qui ont une session audio
-//!   ouverte. Une nouvelle appli prend un emplacement libre, avec les
-//!   réglages retenus pour elle (ou ceux de départ). Une appli disparue
-//!   depuis quelques secondes libère son emplacement.
-//! * Toutes les 100 ms, il règle le volume Windows de chaque appli pour le
-//!   casque (fader × envoi casque × fader du casque) et publie ce volume pour
-//!   que la capture le compense : le stream garde son niveau.
+//! Chaque seconde, il liste les applis qui ont une session audio ouverte.
+//! Une nouvelle appli prend un emplacement libre, avec les réglages retenus
+//! pour elle (ou ceux de départ). Une appli disparue depuis quelques
+//! secondes libère son emplacement.
 //!
-//! Les sessions audio sont gardées d'un passage à l'autre : régler un volume
-//! ne demande pas de tout relister.
+//! mixkik ne change jamais le volume des applis dans Windows : OBS les capte
+//! chacune à 100 % de son côté, et mixkik fait son propre mélange pour le
+//! casque. Le thread lit seulement ce volume pour prévenir l'utilisateur
+//! s'il n'est pas à 100 %, et le remet à 100 % s'il le demande.
 
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
@@ -22,24 +21,18 @@ use crate::apps::{DetectedApp, ProcessCache, group};
 use crate::process::display_name;
 use crate::rt::sleep_unless_stopped;
 use crate::sessions::{Session, SessionInfo, SessionWatcher};
-use crate::shared::{EngineShared, InputShared, Status};
+use crate::shared::{EngineShared, Status};
 
 const TICK: Duration = Duration::from_millis(100);
 const DETECT_EVERY: Duration = Duration::from_secs(1);
 /// Une appli sans session audio depuis ce délai libère son emplacement
 /// (certaines ferment et rouvrent leur session entre deux sons).
 const GRACE: Duration = Duration::from_secs(4);
-/// Volume Windows utilisé pour « couper » une appli dans le casque. Pas
-/// zéro : la capture du stream doit continuer (elle est compensée).
-const MUTE_VOLUME: f32 = 1e-4;
-
 /// Suivi d'un emplacement d'appli.
 struct Slot {
     input: usize,
     /// Processus de l'appli qui ont une session audio.
     pids: Vec<u32>,
-    /// Volume appliqué ; `None` = à (ré)appliquer au prochain passage.
-    applied: Option<f32>,
     last_seen: Instant,
 }
 
@@ -58,11 +51,9 @@ impl ControlWorker {
             .map(|input| Slot {
                 input,
                 pids: Vec::new(),
-                applied: None,
                 last_seen: Instant::now(),
             })
             .collect();
-        let monitor = self.shared.outputs.iter().position(|o| o.monitor);
         let own_pid = std::process::id();
         let mut watcher = SessionWatcher::new();
         let mut cache = ProcessCache::default();
@@ -80,33 +71,20 @@ impl ControlWorker {
                         let pids: Vec<u32> = infos.iter().map(|s| s.pid).collect();
                         cache.update(&pids);
                         let detected = group(&infos, |pid| cache.get(pid), own_pid);
-                        warned_full =
-                            self.update_slots(&mut slots, &sessions, &detected, warned_full);
+                        warned_full = self.update_slots(&mut slots, &detected, warned_full);
+                        self.read_volumes(&slots, &sessions);
                     }
                     Err(e) => log::warn!("liste des sessions audio : {e}"),
                 }
             }
-            if let Some(monitor) = monitor {
-                self.apply_volumes(&mut slots, &sessions, monitor);
-            }
+            self.reset_volumes(&slots, &sessions);
             sleep_unless_stopped(&self.stop, TICK);
-        }
-
-        // En quittant, les applis retrouvent leur volume normal.
-        for slot in &slots {
-            set_volume(&sessions, &slot.pids, 1.0);
         }
     }
 
     /// Place les nouvelles applis, suit celles qui redémarrent, libère les
     /// disparues. Renvoie vrai si l'avertissement « plus de place » est donné.
-    fn update_slots(
-        &self,
-        slots: &mut [Slot],
-        sessions: &[Session],
-        detected: &[DetectedApp],
-        warned: bool,
-    ) -> bool {
+    fn update_slots(&self, slots: &mut [Slot], detected: &[DetectedApp], warned: bool) -> bool {
         let now = Instant::now();
         let mut warned = warned;
         for app in detected {
@@ -122,11 +100,8 @@ impl ControlWorker {
                     if input.app.pid() != app.root {
                         // L'appli a été relancée : nouveau processus à capter.
                         self.assign(slot, app);
-                    } else if slot.pids != app.pids {
-                        // Nouvelle session (ex. l'appli change de sortie) : on
-                        // lui applique le volume au prochain passage.
+                    } else {
                         slot.pids.clone_from(&app.pids);
-                        slot.applied = None;
                     }
                 }
                 None => match slots
@@ -148,7 +123,7 @@ impl ControlWorker {
         for slot in slots.iter_mut() {
             let input = &self.shared.inputs[slot.input];
             if input.app.pid() != 0 && now.duration_since(slot.last_seen) > GRACE {
-                self.release(slot, sessions);
+                self.release(slot);
             }
         }
         warned
@@ -170,74 +145,52 @@ impl ControlWorker {
             send.gain.store(db_to_gain(s.map_or(0.0, |s| s.gain_db)));
         }
         input.app.active.store(app.active, Relaxed);
-        input.app.volume.store(1.0);
-        input.app.sessions.store(0, Relaxed);
+        input.app.windows_volume.store(1.0);
+        input.app.reset_volume.store(false, Relaxed);
         input.state.set(Status::Waiting, "connexion…");
         input.app.assign(app.root, &app.key);
-        slot.applied = None;
         slot.pids.clone_from(&app.pids);
         log::info!("appli détectée : {} ({})", input.name(), app.exe);
     }
 
-    fn release(&self, slot: &mut Slot, sessions: &[Session]) {
+    fn release(&self, slot: &mut Slot) {
         let input = &self.shared.inputs[slot.input];
-        set_volume(sessions, &slot.pids, 1.0);
         log::info!("appli partie : {}", input.name());
         input.app.assign(0, "");
-        input.app.volume.store(1.0);
+        input.app.windows_volume.store(1.0);
         input.app.active.store(false, Relaxed);
         input.state.set(Status::Stopped, "");
         slot.pids.clear();
-        slot.applied = None;
     }
 
-    fn apply_volumes(&self, slots: &mut [Slot], sessions: &[Session], monitor: usize) {
-        let out = &self.shared.outputs[monitor];
-        let out_gain = if out.muted.load(Relaxed) {
-            0.0
-        } else {
-            out.gain.load()
-        };
-        for slot in slots.iter_mut().filter(|s| !s.pids.is_empty()) {
-            let input = &self.shared.inputs[slot.input];
-            let wanted = (input.send_gain(monitor) * out_gain).clamp(MUTE_VOLUME, 1.0);
-            if slot.applied.is_some_and(|v| (v - wanted).abs() <= 1e-5) {
-                continue;
-            }
-            // On baisse : d'abord la compensation, puis le volume ; on monte :
-            // l'inverse. Le stream ne subit ainsi jamais de creux, au pire un
-            // très bref excès pendant la transition.
-            if slot.applied.is_none_or(|v| wanted < v) {
-                input.app.volume.store(wanted);
-            }
-            let n = set_volume(sessions, &slot.pids, wanted);
-            report(input, n, wanted);
-            slot.applied = Some(wanted);
+    /// Publie le volume Windows de chaque appli (le plus bas de ses sessions).
+    fn read_volumes(&self, slots: &[Slot], sessions: &[Session]) {
+        for slot in slots.iter().filter(|s| !s.pids.is_empty()) {
+            let lowest = sessions
+                .iter()
+                .filter(|s| slot.pids.contains(&s.info.pid))
+                .filter_map(|s| s.volume().ok())
+                .fold(1.0f32, f32::min);
+            self.shared.inputs[slot.input]
+                .app
+                .windows_volume
+                .store(lowest);
         }
     }
-}
 
-/// Règle le volume des sessions des processus `pids`. Renvoie combien ont
-/// été réglées.
-fn set_volume(sessions: &[Session], pids: &[u32], volume: f32) -> usize {
-    sessions
-        .iter()
-        .filter(|s| pids.contains(&s.info.pid))
-        .filter(|s| match s.set_volume(volume) {
-            Ok(()) => true,
-            Err(e) => {
-                log::debug!("volume d'une session : {e}");
-                false
+    /// Remet à 100 % les applis pour lesquelles l'utilisateur l'a demandé.
+    fn reset_volumes(&self, slots: &[Slot], sessions: &[Session]) {
+        for slot in slots {
+            let app = &self.shared.inputs[slot.input].app;
+            if !app.reset_volume.swap(false, Relaxed) {
+                continue;
             }
-        })
-        .count()
-}
-
-fn report(input: &InputShared, sessions: usize, volume: f32) {
-    input.app.sessions.store(sessions as u32, Relaxed);
-    // Sans session réglée, l'appli joue à plein volume : pas de compensation.
-    input
-        .app
-        .volume
-        .store(if sessions == 0 { 1.0 } else { volume });
+            for session in sessions.iter().filter(|s| slot.pids.contains(&s.info.pid)) {
+                if let Err(e) = session.set_volume(1.0) {
+                    log::warn!("remise à 100 % impossible : {e}");
+                }
+            }
+            app.windows_volume.store(1.0);
+        }
+    }
 }

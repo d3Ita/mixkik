@@ -455,16 +455,42 @@ impl MixkikApp {
 
             ui.add_space(4.0);
             ui.label(RichText::new("ENVOIS").small().color(theme::TEXT_FAINT));
-            for (o, (id, name, monitor)) in outputs.iter().enumerate() {
+            for (o, (id, name, _)) in outputs.iter().enumerate() {
                 let Some(send) = sends.iter_mut().find(|s| s.output == *id) else {
                     continue;
                 };
-                let max_db = if is_app && *monitor {
-                    0.0
-                } else {
-                    taper::MAX_DB
-                };
-                changed |= send_row(ui, engine, index, o, send, name, accent, max_db);
+                changed |= send_row(ui, engine, index, o, send, name, accent);
+            }
+
+            // OBS capte l'appli après le volume de Windows : on prévient s'il
+            // n'est pas à 100 %.
+            let windows_volume = live.app.windows_volume.load();
+            if is_app && windows_volume < 0.995 {
+                ui.add_space(2.0);
+                ui.label(
+                    RichText::new(format!(
+                        "Windows : {:.0} %",
+                        (windows_volume * 100.0).round()
+                    ))
+                    .small()
+                    .color(theme::ORANGE),
+                )
+                .on_hover_text(
+                    "Cette appli est baissée dans le mélangeur de volume de Windows : \
+                     OBS la reçoit moins fort. Remets-la à 100 % pour que le stream \
+                     l'ait au maximum.",
+                );
+                if widgets::pill(
+                    ui,
+                    "Remettre à 100 %",
+                    false,
+                    theme::ORANGE,
+                    ui.available_width(),
+                )
+                .clicked()
+                {
+                    with_engine(engine, |e| e.reset_app_volume(index));
+                }
             }
         });
 
@@ -502,11 +528,19 @@ impl MixkikApp {
             ui.label(RichText::new(&output.name).strong().size(15.0));
             let kind = if output.monitor { "ÉCOUTE" } else { "SORTIE" };
             ui.label(RichText::new(kind).small().color(theme::TEXT_FAINT));
-            status_line(ui, live.state.status(), &live.state.detail());
+            let detail = live.state.detail();
+            status_line(ui, live.state.status(), &detail);
+            if output.monitor && detail.to_lowercase().contains("cable") {
+                ui.label(
+                    RichText::new("C'est le câble muet : choisis ton casque dans Réglages")
+                        .small()
+                        .color(theme::RED),
+                );
+            }
             fader_block(ui, &meters, output.muted, height, |ui| {
                 let r = widgets::fader(ui, &mut output.gain_db, height, accent, taper::MAX_DB);
                 let r = if output.monitor {
-                    r.on_hover_text("Règle tout ce que tu entends : micro et applis")
+                    r.on_hover_text("Règle tout ce que tu entends, sans toucher au stream")
                 } else {
                     r
                 };
@@ -896,7 +930,6 @@ fn send_row(
     send: &mut Send,
     output_name: &str,
     accent: Color32,
-    max_db: f32,
 ) -> bool {
     let mut changed = false;
     ui.horizontal(|ui| {
@@ -917,14 +950,15 @@ fn send_row(
             changed = true;
         }
         let width = ui.available_width() - 2.0;
-        let hint = if max_db <= 0.0 {
-            "\nVolume de l'appli dans ton casque (réglé dans Windows, \
-             sans toucher au stream)"
-        } else {
-            ""
-        };
-        let r = widgets::send_fader(ui, &mut send.gain_db, width, accent, send.enabled, max_db)
-            .on_hover_text(format!("{}{hint}", widgets::db_text(send.gain_db)));
+        let r = widgets::send_fader(
+            ui,
+            &mut send.gain_db,
+            width,
+            accent,
+            send.enabled,
+            taper::MAX_DB,
+        )
+        .on_hover_text(widgets::db_text(send.gain_db));
         if r.changed() {
             with_engine(engine, |e| e.set_send_gain_db(input, output, send.gain_db));
             changed = true;
@@ -1022,6 +1056,15 @@ fn remembered_apps(ui: &mut egui::Ui, config: &mut Config) {
 }
 
 fn outputs_editor(ui: &mut egui::Ui, outputs: &mut Vec<Output>, devices: &DeviceLists) {
+    ui.label(
+        RichText::new(
+            "Pour le casque, choisis ton vrai casque (pas « Par défaut ») : la \
+             sortie par défaut de Windows sera le câble muet où jouent les applis.",
+        )
+        .small()
+        .color(theme::TEXT_FAINT),
+    );
+    ui.end_row();
     let mut remove = None;
     let mut new_monitor = None;
     let count = outputs.len();
@@ -1033,8 +1076,8 @@ fn outputs_editor(ui: &mut egui::Ui, outputs: &mut Vec<Output>, devices: &Device
             if ui
                 .checkbox(&mut output.monitor, "écoute (casque)")
                 .on_hover_text(
-                    "La sortie où tu écoutes. Les applis y jouent directement ; \
-                     mixkik y règle leur volume.",
+                    "La sortie où tu écoutes. Une appli jamais réglée y est \
+                     envoyée, et nulle part ailleurs.",
                 )
                 .changed()
                 && output.monitor

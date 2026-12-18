@@ -134,11 +134,12 @@ pub struct AppSlot {
     key: Mutex<String>,
     /// Vrai si l'appli joue du son en ce moment.
     pub active: AtomicBool,
-    /// Volume Windows actuellement appliqué (0 → 1). La capture est
-    /// multipliée par son inverse pour que le stream n'en dépende pas.
-    pub volume: AtomicF32,
-    /// Nombre de sessions audio Windows pilotées.
-    pub sessions: AtomicU32,
+    /// Volume de l'appli dans le mélangeur de Windows (0 → 1, le plus bas
+    /// de ses sessions). mixkik n'y touche pas : sous 100 %, OBS et mixkik
+    /// reçoivent l'appli baissée, et l'interface le signale.
+    pub windows_volume: AtomicF32,
+    /// Demande de l'interface : remettre l'appli à 100 % dans Windows.
+    pub reset_volume: AtomicBool,
 }
 
 impl AppSlot {
@@ -204,7 +205,7 @@ impl InputShared {
             reduction_db: AtomicF32::default(),
             has_effects: false,
             app: AppSlot {
-                volume: AtomicF32::new(1.0),
+                windows_volume: AtomicF32::new(1.0),
                 ..AppSlot::default()
             },
         }
@@ -254,7 +255,7 @@ pub struct OutputShared {
     pub muted: AtomicBool,
     pub peak: StereoPeak,
     pub state: StatusCell,
-    /// Sortie d'écoute (casque) : les applis y jouent directement.
+    /// Sortie d'écoute (casque).
     pub monitor: bool,
     /// Nombre de fois où une entrée n'a pas fourni assez de son à temps.
     pub underruns: AtomicU32,

@@ -232,8 +232,8 @@ pub struct Output {
     pub device: Option<String>,
     pub gain_db: f32,
     pub muted: bool,
-    /// Sortie d'écoute (le casque). Les applis y jouent directement : leur
-    /// niveau y est réglé par le volume Windows de l'appli, pas par un mixage.
+    /// Sortie d'écoute (le casque) : une appli jamais réglée y est envoyée,
+    /// et nulle part ailleurs.
     pub monitor: bool,
 }
 
@@ -261,30 +261,18 @@ impl Default for Config {
             version: CONFIG_VERSION,
             general: General::default(),
             mic_effects: MicChainParams::default(),
-            inputs: vec![Input {
-                name: "Micro".into(),
-                // Le micro choisi dans Windows ; modifiable dans Réglages.
-                source: Source::Device { name: None },
-                effects: true,
-                sends: vec![Send::on(OUTPUT_STREAM)],
-                ..Input::default()
-            }],
+            // Rien de préréglé : les applis sont détectées toutes seules, et
+            // OBS capte le micro et chaque appli de son côté. Un micro avec
+            // effets ou une sortie vers OBS s'ajoutent dans Réglages.
+            inputs: Vec::new(),
             apps: Vec::new(),
-            outputs: vec![
-                Output {
-                    id: OUTPUT_HEADPHONES.into(),
-                    name: "Casque".into(),
-                    device: None,
-                    monitor: true,
-                    ..Output::default()
-                },
-                Output {
-                    id: OUTPUT_STREAM.into(),
-                    name: "Stream (OBS)".into(),
-                    device: Some("CABLE Input".into()),
-                    ..Output::default()
-                },
-            ],
+            outputs: vec![Output {
+                id: OUTPUT_HEADPHONES.into(),
+                name: "Casque".into(),
+                device: None,
+                monitor: true,
+                ..Output::default()
+            }],
         };
         config.sanitize();
         config
@@ -563,20 +551,27 @@ mod tests {
     fn nothing_prefilled_by_default() {
         let c = Config::default();
         assert!(c.apps.is_empty(), "aucune appli préréglée");
-        assert_eq!(c.inputs.len(), 1);
-        let mic = &c.inputs[0];
-        assert_eq!(
-            mic.source,
-            Source::Device { name: None },
-            "micro de Windows"
-        );
-        assert!(Config::sends_to(mic, OUTPUT_STREAM));
-        assert_eq!(c.outputs.iter().filter(|o| o.monitor).count(), 1);
+        assert!(c.inputs.is_empty(), "OBS capte le micro lui-même");
+        assert_eq!(c.outputs.len(), 1);
+        assert!(c.outputs[0].monitor);
+    }
+
+    fn two_outputs() -> Config {
+        Config::from_toml(
+            r#"
+            [[outputs]]
+            id = "casque"
+            monitor = true
+            [[outputs]]
+            id = "stream"
+            "#,
+        )
+        .unwrap()
     }
 
     #[test]
     fn new_app_plays_in_headphones_only() {
-        let c = Config::default();
+        let c = two_outputs();
         let a = c.app_settings("spotify.exe");
         assert!(a.send(OUTPUT_HEADPHONES).unwrap().enabled);
         assert!(!a.send(OUTPUT_STREAM).unwrap().enabled);
@@ -584,7 +579,7 @@ mod tests {
 
     #[test]
     fn remembered_app_settings_are_kept() {
-        let mut c = Config::default();
+        let mut c = two_outputs();
         let mut a = c.app_settings("discord.exe");
         a.gain_db = -6.0;
         a.sends[1].enabled = true;
@@ -600,7 +595,7 @@ mod tests {
         let c = Config::from_toml("[general]\nbuffer_ms = 30\n").unwrap();
         assert_eq!(c.general.buffer_ms, 30);
         assert_eq!(c.general.sample_rate, 48_000);
-        assert_eq!(c.outputs.len(), 2);
+        assert_eq!(c.outputs.len(), 1);
         assert_eq!(c.mic_effects, MicChainParams::default());
     }
 

@@ -5,10 +5,17 @@ Rust. Pas de pilote maison, et il consomme moins de 1 % d'un cœur de
 processeur.
 
 ```
- Micro ── effets ───────────┐
- chaque appli qui sort du   ├──► Casque   (volume de chaque appli réglé par mixkik)
- son, détectée toute seule ─┴──► Stream ──► CABLE Input ──► OBS
+                              ┌──► OBS : une source par appli, à 100 %
+ Jeu, Discord, Spotify…       │    (tu règles le stream dans OBS)
+ jouent à 100 % dans un  ─────┤
+ « câble muet » (VB-Cable)    └──► mixkik : une tranche par appli ──► ton casque
+                                   (tu règles ton écoute dans mixkik)
 ```
+
+Le but : **le stream et ton écoute sont réglés séparément**. OBS reçoit
+chaque appli à fond, sur sa propre piste, et tu fais ton mix stream dans
+OBS. mixkik fait ton mix à toi : baisser Spotify dans mixkik ne le baisse
+que dans ton casque, jamais sur le stream.
 
 ## Ce que ça fait
 
@@ -16,14 +23,15 @@ processeur.
   son (jeu, Discord, Spotify, navigateur…), il apparaît dans le mixeur avec
   son nom ; quand il s'arrête, sa tranche disparaît. Rien à déclarer, rien de
   préréglé.
-- **Le micro** : celui choisi dans Windows, ou un autre au choix.
-- **Effets micro** : noise gate, égaliseur 3 bandes, compresseur, limiteur.
-- **Sorties** : le casque, et un mix « stream » envoyé à OBS par VB-Cable.
-- **Deux mix séparés** : chaque entrée a son propre niveau vers le casque et
-  vers le stream. Baisser Discord dans ton casque ne change rien pour tes
-  viewers, et inversement.
+- **Ton écoute, sans toucher au stream** : mixkik ne modifie jamais le volume
+  des applis dans Windows. Il les capte à 100 % et les mélange lui-même dans
+  ton casque.
+- **Alerte** si une appli est baissée dans le mélangeur de Windows (OBS la
+  recevrait moins fort), avec un bouton pour la remettre à 100 %.
 - **Interface façon table de mixage** : faders gradués, vumètres stéréo avec
-  maintien de crête, voyant de gate et de compression.
+  maintien de crête.
+- **En option** : un micro avec effets (gate, égaliseur 3 bandes,
+  compresseur, limiteur) et d'autres sorties, à ajouter dans *Réglages*.
 - **Discret** : démarre avec Windows (option), se cache dans la zone de
   notification, retient tous les réglages.
 
@@ -33,7 +41,7 @@ mixkik n'installe **aucun pilote**. Il utilise seulement :
 
 - les fonctions audio standard de Windows (WASAPI) ;
 - [VB-Cable](https://vb-audio.com/Cable/), un câble virtuel gratuit et signé
-  par Microsoft, pour passer le son à OBS.
+  par Microsoft, qui sert de « câble muet » où jouent les applis.
 
 Pas besoin du « mode test » de Windows, donc pas de souci avec Ricochet
 (Call of Duty) ni avec les autres anti-triches.
@@ -58,34 +66,63 @@ Pas besoin du « mode test » de Windows, donc pas de souci avec Ricochet
 Pour désinstaller : *Paramètres Windows → Applications*. Tes réglages sont
 gardés dans `%APPDATA%\mixkik`.
 
-## Brancher OBS
+## Mise en place (une seule fois)
 
-1. Dans OBS, ajouter une source **Capture audio (entrée)** et choisir
-   **CABLE Output (VB-Audio Virtual Cable)**.
-2. Dans *Propriétés audio avancées*, cocher les pistes voulues pour cette
-   source (par exemple pistes 1 et 2 : live et VOD).
-3. Retirer des pistes 1 et 2 les anciennes sources micro, jeu et Discord
-   d'OBS, sinon on les entend en double.
+### 1. Windows : les applis jouent dans le câble muet
 
-### Spotify et les DMCA
+*Paramètres → Système → Son* : choisis **CABLE Input** comme périphérique de
+sortie par défaut. Toutes les applis y jouent désormais à 100 %, sans que tu
+les entendes directement : c'est mixkik qui te les renvoie.
 
-Une appli qui apparaît pour la première fois **n'est envoyée nulle part
-ailleurs que dans ton casque** : c'est toi qui choisis ce qui part au stream,
-d'un clic sur « Stream ». Tout ce qui passe par VB-Cable arrive sur les mêmes
-pistes, VOD comprise : laisse Spotify hors du stream et garde la source
-Spotify d'OBS que tu as déjà, uniquement sur la piste 1 (live).
+Dans Discord : *Paramètres → Voix et vidéo → Périphérique de sortie* →
+*Par défaut*.
+
+### 2. mixkik : ton casque
+
+*Réglages → Sorties* : pour « Casque », choisis **ton vrai casque** (pas
+« Par défaut », qui est maintenant le câble muet), puis *Appliquer*. Les
+applis qui jouent apparaissent dans le mixeur.
+
+### 3. OBS : une source par appli
+
+1. Désactive (ou supprime) **Audio du bureau** : il contiendrait tout le
+   câble muet, donc toutes les applis mélangées.
+2. Pour chaque appli à envoyer au stream : *Sources → + → Capture audio
+   d'application (BÊTA)*, puis choisis la fenêtre de l'appli.
+3. *Propriétés audio avancées* : coche les pistes de chaque source. Par
+   exemple :
+   - jeu et Discord : pistes 1 et 2 (live et VOD) ;
+   - Spotify : piste 1 seulement (live), à cause des DMCA.
+4. Règle le niveau de chaque source dans le mélangeur d'OBS : c'est ton mix
+   stream.
+
+### 4. Le micro
+
+Le plus simple : une source *Capture audio (entrée)* sur ton micro dans OBS,
+avec ses filtres (porte de bruit, compresseur, égaliseur, limiteur).
+
+### Le jeu : via mixkik ou en direct
+
+Passer par mixkik ajoute environ 10 à 30 ms de retard entre le jeu et ton
+casque (*Réglages → réserve* : plus bas = moins de retard, tant que ça ne
+craque pas). Si tu préfères zéro retard pour le jeu : dans le *Mélangeur de
+volume* de Windows, règle la sortie du jeu sur ton casque, et coupe son envoi
+« Casque » dans mixkik pour ne pas l'entendre en double. Le jeu dans ton
+casque et sur le stream sont alors liés : baisse-le pour toi dans le jeu,
+remonte-le pour le stream dans OBS (filtre « Gain »).
 
 ## Utilisation
 
 - **Faders** : de -∞ à +12 dB, plus précis autour de 0 dB. Glisser pour
   régler (avec Maj : réglage fin), molette : ±0,5 dB, double-clic : 0 dB.
 - **Envois** : sous chaque entrée, un bouton et un petit fader par sortie.
-  Le bouton allume ou coupe l'envoi, le fader règle son niveau.
+  Le bouton allume ou coupe l'envoi, le fader règle son niveau. Une appli
+  nouvelle va dans le casque, et nulle part ailleurs.
 - **Muet** : coupe une entrée ou une sortie, en douceur (pas de clic).
 - **Effets micro** : l'onglet du même nom règle gate, égaliseur, compresseur
   et limiteur en direct. Le témoin « gate » s'allume quand tu parles.
-- **Réglages** : choix du micro et des sorties, applis retenues, lancement
-  avec Windows.
+- **Réglages** : sorties, micro en option, applis retenues, lancement avec
+  Windows.
 - **La croix** cache la fenêtre : le mixeur continue de tourner. Pour quitter,
   clic droit sur l'icône dans la zone de notification → *Quitter*.
 
@@ -104,22 +141,11 @@ Spotify d'OBS que tu as déjà, uniquement sur la piste 1 (live).
   permet d'en oublier une.
 - Jusqu'à 24 applis en même temps.
 
-### Le volume des applis dans le casque
+### Le volume des applis dans Windows
 
-Les applis continuent de jouer directement dans ton casque, sans détour
-(aucune latence ajoutée pour le jeu). Pour régler ce que tu entends, mixkik
-pilote leur volume dans le mélangeur de Windows : fader de l'entrée × envoi
-« Casque » × fader du casque. Il compense exactement cette baisse dans ce
-qu'il capte, donc **le stream garde son niveau**, même si tu coupes une appli
-dans ton casque.
-
-Conséquences pratiques :
-
-- ne règle plus ces applis dans le mélangeur de volume de Windows : mixkik
-  remet son propre réglage toutes les deux secondes ;
-- l'envoi « Casque » d'une appli monte au maximum à 0 dB (Windows ne sait
-  pas amplifier une appli) ;
-- quand mixkik s'arrête, chaque appli retrouve son volume normal.
+mixkik ne touche jamais au volume des applis dans le mélangeur de Windows :
+c'est ce volume que reçoit OBS. Si une appli y est baissée, sa tranche
+affiche « Windows : 40 % » en orange, avec un bouton *Remettre à 100 %*.
 
 ## Réglages
 
@@ -135,8 +161,9 @@ mixkik --list-apps         # applis détectées en ce moment
 mixkik --headless          # le mixeur sans interface, avec les niveaux chaque seconde
 ```
 
-Pour vérifier qu'OBS reçoit bien le son, l'outil `tone.exe` (dans l'artefact
-de la CI ou après compilation) joue un bip :
+Pour vérifier le montage, l'outil `tone.exe` (dans l'artefact de la CI ou
+après compilation) joue un bip dans une sortie ; il apparaît dans mixkik
+comme n'importe quelle appli :
 
 ```powershell
 tone.exe "CABLE Input" 10
@@ -162,7 +189,7 @@ cargo test --workspace
 |------------------|------|
 | `crates/dsp`     | Effets et rééchantillonnage. Pur calcul, testé, sans allocation. |
 | `crates/config`  | Lecture, validation et sauvegarde des réglages. |
-| `crates/engine`  | Moteur audio WASAPI, détection des applis, volume casque. |
+| `crates/engine`  | Moteur audio WASAPI, détection des applis. |
 | `crates/app`     | Interface egui, icône de notification, ligne de commande. |
 | `packaging`      | Script de l'installateur (Inno Setup). |
 | `driver`         | Réservé au futur pilote virtuel (optionnel, pas encore commencé). |
@@ -187,12 +214,10 @@ cargo test --workspace
   la range dans un emplacement libre. Les emplacements et leurs files sont
   préparés au démarrage : l'arrivée d'une appli ne provoque aucune
   allocation dans les threads audio.
-- **Volume casque des applis** : un thread de contrôle (hors temps réel)
-  règle le volume de session Windows de chaque appli. La capture par
-  application passe *après* ce volume ; le thread de capture la multiplie
-  donc par l'inverse du volume appliqué, avec un lissage de quelques
-  millisecondes. Mesuré : casque à -20 dB ou coupé (-80 dB), stream
-  inchangé à 0,1 dB près.
+- **Volume Windows intact** : la capture par application passe *après* le
+  volume de l'appli dans Windows, pour mixkik comme pour OBS. mixkik ne le
+  modifie donc jamais ; il le lit seulement pour prévenir s'il n'est pas à
+  100 %.
 - **Publication** : chaque tag `v*` déclenche la CI, qui compile, construit
   l'installateur et crée la version sur GitHub.
 

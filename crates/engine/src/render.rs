@@ -139,12 +139,7 @@ impl RenderWorker {
 
         for route in &mut self.routes {
             let input = &self.shared.inputs[route.input];
-            // Une appli joue déjà directement dans le casque : ne pas la doubler.
-            let gain = if input.is_app() && output.monitor {
-                0.0
-            } else {
-                input.send_gain(self.index)
-            };
+            let gain = input.send_gain(self.index);
 
             if input.is_app() {
                 let generation = input.app.generation();

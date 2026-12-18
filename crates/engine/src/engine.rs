@@ -99,8 +99,7 @@ impl Engine {
         });
         let stop = Arc::new(AtomicBool::new(false));
 
-        // Une file par couple (entrée, sortie). Les applis jouent déjà
-        // directement dans le casque : pas de file vers la sortie d'écoute.
+        // Une file par couple (entrée, sortie).
         let mut routes: Vec<Vec<Route>> = (0..n_out).map(|_| Vec::new()).collect();
         let mut captures = Vec::new();
         let mut effect_params = Vec::new();
@@ -113,9 +112,6 @@ impl Engine {
             });
             let mut producers = Vec::with_capacity(n_out);
             for (o, output_routes) in routes.iter_mut().enumerate() {
-                if is_app && shared.outputs[o].monitor {
-                    continue;
-                }
                 let (producer, consumer) = RingBuffer::new(capacity);
                 producers.push(producer);
                 output_routes.push(Route {
@@ -150,7 +146,6 @@ impl Engine {
                 stop: Arc::clone(&stop),
                 producers,
                 effects,
-                compensation: SmoothedGain::new(1.0, sr, fader_ms()),
             });
         }
 
@@ -206,6 +201,13 @@ impl Engine {
     pub fn remember_app(&self, settings: &AppSettings) {
         if let Ok(mut c) = self.config.lock() {
             c.remember_app(settings.clone());
+        }
+    }
+
+    /// Remet à 100 % le volume Windows de l'appli de l'entrée `input`.
+    pub fn reset_app_volume(&self, input: usize) {
+        if let Some(i) = self.shared.inputs.get(input) {
+            i.app.reset_volume.store(true, Relaxed);
         }
     }
 

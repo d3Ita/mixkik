@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::time::Duration;
 
-use mixkik_dsp::{MicChain, MicChainParams, SmoothedGain};
+use mixkik_dsp::{MicChain, MicChainParams};
 use rtrb::{Consumer, Producer};
 use wasapi::{AudioClient, Direction, SampleType, StreamMode, WaveFormat};
 
@@ -20,8 +20,6 @@ const CAPTURE_BUFFER_HNS: i64 = 1_000_000;
 const RETRY_DELAY: Duration = Duration::from_secs(2);
 /// Un emplacement libre vérifie s'il a reçu une appli à ce rythme.
 const IDLE_POLL: Duration = Duration::from_millis(150);
-/// Volume Windows minimal pris en compte : en dessous, on ne compense plus.
-const MIN_APP_VOLUME: f32 = 1e-4;
 
 /// Ce que capte un thread.
 pub(crate) enum CaptureSource {
@@ -41,8 +39,6 @@ pub(crate) struct CaptureWorker {
     pub producers: Vec<Producer<f32>>,
     /// Chaîne d'effets et file de réglages, pour l'entrée micro.
     pub effects: Option<(MicChain, Consumer<MicChainParams>)>,
-    /// Compensation du volume Windows de l'appli (voir `AppSlot::volume`).
-    pub compensation: SmoothedGain,
 }
 
 impl CaptureWorker {
@@ -93,7 +89,6 @@ impl CaptureWorker {
                 let pid = input.app.pid();
                 // `true` : l'appli et tous ses processus enfants.
                 let client = AudioClient::new_application_loopback_client(pid, true)?;
-                self.compensation = SmoothedGain::new(1.0, sample_rate as f32, 15.0);
                 (client, input.app.key())
             }
         };
@@ -146,28 +141,9 @@ impl CaptureWorker {
         result
     }
 
-    /// Compensation, effets, vumètre, puis envoi vers chaque sortie. Sans
-    /// allocation.
+    /// Effets, vumètre, puis envoi vers chaque sortie. Sans allocation.
     fn process_block(&mut self, stereo: &mut [f32], mono: &mut [f32]) {
         let input = &self.shared.inputs[self.index];
-
-        if input.is_app() {
-            // L'appli a été baissée dans le casque : on remonte d'autant ce qu'on capte.
-            self.compensation
-                .set_target(1.0 / input.app.volume.load().max(MIN_APP_VOLUME));
-            if self.compensation.is_settled() {
-                let g = self.compensation.current();
-                if g != 1.0 {
-                    stereo.iter_mut().for_each(|x| *x *= g);
-                }
-            } else {
-                for frame in stereo.as_chunks_mut::<2>().0 {
-                    let g = self.compensation.next_gain();
-                    frame[0] *= g;
-                    frame[1] *= g;
-                }
-            }
-        }
 
         if let Some((chain, params)) = &mut self.effects {
             while let Ok(p) = params.pop() {

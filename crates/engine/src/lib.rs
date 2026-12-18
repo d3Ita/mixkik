@@ -8,8 +8,9 @@
 //!  emplacement appli 2 (Spotify) ─────┤  (une par couple   └─> thread lecture « Stream » ─> OBS
 //!  emplacement appli 3 (jeu) ─────────┘   entrée/sortie)
 //!                    ▲
-//!  thread de contrôle : détecte les applis qui ont une session audio,
-//!  les range dans les emplacements libres, règle leur volume casque.
+//!  thread de contrôle : détecte les applis qui ont une session audio et
+//!  les range dans les emplacements libres. Il ne touche pas à leur volume
+//!  Windows : OBS les capte chacune à 100 % de son côté.
 //! ```
 //!
 //! * Chaque entrée et chaque sortie a son propre thread WASAPI en mode
