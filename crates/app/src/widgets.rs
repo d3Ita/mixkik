@@ -2,8 +2,8 @@
 //! curseur d'envoi, interrupteur, boutons, onglets.
 
 use eframe::egui::{
-    self, Align2, Color32, CornerRadius, FontId, Rect, Response, Sense, Stroke, StrokeKind, Ui,
-    Vec2, pos2, vec2,
+    self, Align2, Color32, CornerRadius, FontId, Rect, Response, Sense, Stroke, StrokeKind,
+    TextureHandle, Ui, Vec2, pos2, vec2,
 };
 
 use crate::meter::MeterState;
@@ -390,10 +390,30 @@ pub fn tabs(ui: &mut Ui, labels: &[&str], selected: usize) -> Option<usize> {
     clicked
 }
 
-/// Pastille d'une tranche : initiale du nom sur fond de la couleur d'accent.
-pub fn badge(ui: &mut Ui, name: &str, accent: Color32, size: f32) {
+/// Ce qu'affiche la pastille d'une tranche.
+pub enum Badge<'a> {
+    /// Icône de l'appli, lue dans son exécutable.
+    Icon(&'a TextureHandle),
+    /// Initiale du nom, si l'appli n'a pas d'icône.
+    Letter(&'a str),
+    Headphones,
+    Mic,
+    Broadcast,
+}
+
+/// Pastille d'une tranche : icône de l'appli, ou pictogramme dessiné.
+pub fn badge(ui: &mut Ui, badge: &Badge<'_>, accent: Color32, size: f32) {
     let (rect, _) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
-    let painter = ui.painter_at(rect);
+    let painter = ui.painter_at(rect.expand(1.0));
+    if let Badge::Icon(texture) = badge {
+        painter.image(
+            texture.id(),
+            rect,
+            Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+            Color32::WHITE,
+        );
+        return;
+    }
     painter.rect_filled(rect, CornerRadius::same(9), accent.gamma_multiply(0.22));
     painter.rect_stroke(
         rect,
@@ -401,17 +421,63 @@ pub fn badge(ui: &mut Ui, name: &str, accent: Color32, size: f32) {
         Stroke::new(1.0, accent.gamma_multiply(0.6)),
         StrokeKind::Inside,
     );
-    let initial: String = name
-        .chars()
-        .find(|c| c.is_alphanumeric())
-        .map_or_else(|| "?".into(), |c| c.to_uppercase().collect());
-    painter.text(
-        rect.center(),
-        Align2::CENTER_CENTER,
-        initial,
-        FontId::proportional(size * 0.48),
-        accent,
-    );
+    let c = rect.center();
+    let u = size / 34.0;
+    let stroke = Stroke::new(2.0 * u, accent);
+    match badge {
+        Badge::Icon(_) => {}
+        Badge::Letter(name) => {
+            let initial: String = name
+                .chars()
+                .find(|c| c.is_alphanumeric())
+                .map_or_else(|| "?".into(), |c| c.to_uppercase().collect());
+            painter.text(
+                c,
+                Align2::CENTER_CENTER,
+                initial,
+                FontId::proportional(size * 0.48),
+                accent,
+            );
+        }
+        Badge::Headphones => {
+            // Arceau, puis les deux écouteurs.
+            painter.add(arc(c + vec2(0.0, 1.0 * u), 9.0 * u, 180.0, 360.0, stroke));
+            for side in [-1.0, 1.0] {
+                let cup = Rect::from_center_size(
+                    c + vec2(side * 8.0 * u, 4.5 * u),
+                    vec2(5.0 * u, 9.0 * u),
+                );
+                painter.rect_filled(cup, CornerRadius::same((2.0 * u) as u8), accent);
+            }
+        }
+        Badge::Mic => {
+            let capsule = Rect::from_center_size(c - vec2(0.0, 3.5 * u), vec2(7.0 * u, 12.0 * u));
+            painter.rect_filled(capsule, CornerRadius::same((3.5 * u) as u8), accent);
+            painter.add(arc(c - vec2(0.0, 2.0 * u), 7.0 * u, 0.0, 180.0, stroke));
+            painter.vline(c.x, c.y + 5.0 * u..=c.y + 9.0 * u, stroke);
+            painter.hline(c.x - 4.0 * u..=c.x + 4.0 * u, c.y + 9.0 * u, stroke);
+        }
+        Badge::Broadcast => {
+            painter.circle_filled(c, 2.8 * u, accent);
+            for (radius, alpha) in [(6.5, 1.0), (11.0, 0.6)] {
+                let s = Stroke::new(stroke.width, accent.gamma_multiply(alpha));
+                painter.add(arc(c, radius * u, -45.0, 45.0, s));
+                painter.add(arc(c, radius * u, 135.0, 225.0, s));
+            }
+        }
+    }
+}
+
+/// Arc de cercle, angles en degrés (0 = droite, 90 = bas).
+fn arc(center: egui::Pos2, radius: f32, from: f32, to: f32, stroke: Stroke) -> egui::Shape {
+    let steps = 24;
+    let points = (0..=steps)
+        .map(|k| {
+            let a = (from + (to - from) * k as f32 / steps as f32).to_radians();
+            center + radius * vec2(a.cos(), a.sin())
+        })
+        .collect();
+    egui::Shape::line(points, stroke)
 }
 
 /// Petit voyant rond.

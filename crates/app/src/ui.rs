@@ -1,5 +1,6 @@
 //! Interface : table de mixage, effets micro et réglages.
 
+use std::collections::HashMap;
 use std::ops::RangeInclusive;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering::Relaxed;
@@ -17,7 +18,7 @@ use mixkik_engine::{Engine, EngineShared, Status};
 use crate::meter::MeterState;
 use crate::theme;
 use crate::tray::{Tray, TrayMsg};
-use crate::widgets;
+use crate::widgets::{self, Badge};
 
 const STRIP_WIDTH: f32 = 152.0;
 const STRIP_GAP: f32 = 10.0;
@@ -156,6 +157,8 @@ struct MixkikApp {
     quitting: bool,
     notice: Option<String>,
     fader_height: f32,
+    /// Icône de chaque appli (clé : exécutable), chargée une seule fois.
+    icons: HashMap<String, Option<egui::TextureHandle>>,
 }
 
 impl MixkikApp {
@@ -194,6 +197,7 @@ impl MixkikApp {
             quitting: false,
             notice: None,
             fader_height: *FADER_HEIGHT.start(),
+            icons: HashMap::new(),
         };
         app.restart_engine();
         app
@@ -207,6 +211,33 @@ impl MixkikApp {
         self.input_meters = vec![Meters::default(); engine.shared().inputs.len()];
         self.output_meters = vec![Meters::default(); self.config.outputs.len()];
         self.engine = Some(engine);
+    }
+
+    /// Icône de l'appli `key`, lue dans l'exécutable du processus `pid`.
+    fn app_icon(
+        &mut self,
+        ctx: &egui::Context,
+        key: &str,
+        pid: u32,
+    ) -> Option<egui::TextureHandle> {
+        if let Some(icon) = self.icons.get(key) {
+            return icon.clone();
+        }
+        if pid == 0 {
+            return None;
+        }
+        let texture = mixkik_engine::process::image_path(pid)
+            .and_then(|path| crate::appicon::load(&path))
+            .map(|rgba| {
+                let size = crate::appicon::SIZE as usize;
+                ctx.load_texture(
+                    format!("icone-{key}"),
+                    egui::ColorImage::from_rgba_unmultiplied([size, size], &rgba),
+                    egui::TextureOptions::LINEAR,
+                )
+            });
+        self.icons.insert(key.to_owned(), texture.clone());
+        texture
     }
 
     fn mark_dirty(&mut self) {
@@ -384,6 +415,16 @@ impl MixkikApp {
                 input.sends.clone(),
             )
         };
+        let icon = if is_app {
+            self.app_icon(ui.ctx(), &live.app.key(), live.app.pid())
+        } else {
+            None
+        };
+        let badge = match &icon {
+            Some(texture) => Badge::Icon(texture),
+            None if is_app => Badge::Letter(&name),
+            None => Badge::Mic,
+        };
         let engine = &self.engine;
         let mut changed = false;
         let mut open_effects = false;
@@ -396,7 +437,7 @@ impl MixkikApp {
             } else {
                 "entrée".into()
             };
-            strip_head(ui, &name, &subtitle, accent, |ui| {
+            strip_head(ui, &badge, &name, &subtitle, accent, |ui| {
                 if is_app {
                     app_status_line(ui, live);
                 } else {
@@ -527,7 +568,12 @@ impl MixkikApp {
         widgets::strip_frame(ui, size, accent, |ui| {
             let kind = if output.monitor { "écoute" } else { "sortie" };
             let detail = live.state.detail();
-            strip_head(ui, &output.name, kind, accent, |ui| {
+            let badge = if output.monitor {
+                Badge::Headphones
+            } else {
+                Badge::Broadcast
+            };
+            strip_head(ui, &badge, &output.name, kind, accent, |ui| {
                 if output.monitor && detail.to_lowercase().contains("cable") {
                     ui.horizontal(|ui| {
                         widgets::led(ui, theme::RED);
@@ -916,6 +962,7 @@ fn no_apps_hint(ui: &mut egui::Ui, size: Vec2) {
 /// Haut d'une tranche, de hauteur fixe : pastille, nom, sous-titre, statut.
 fn strip_head(
     ui: &mut egui::Ui,
+    badge: &Badge<'_>,
     name: &str,
     subtitle: &str,
     accent: Color32,
@@ -931,7 +978,7 @@ fn strip_head(
             ui.add_space(2.0);
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
-                widgets::badge(ui, name, accent, 34.0);
+                widgets::badge(ui, badge, accent, 34.0);
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 1.0;
                     ui.add(egui::Label::new(RichText::new(name).strong().size(14.0)).truncate())
