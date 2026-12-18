@@ -1,0 +1,152 @@
+# mixkik
+
+Un mixeur audio léger et indépendant pour streamer sous Windows, écrit en
+Rust. Pas de pilote maison, et il consomme moins de 1 % d'un cœur de
+processeur.
+
+```
+ Micro (fifine) ── effets ──┐
+ Jeu      (capté direct) ───┼──► Casque
+ Discord  (capté direct) ───┤
+ Spotify  (capté direct) ───┴──► Stream ──► CABLE Input ──► OBS
+```
+
+## Ce que ça fait
+
+- **Entrées** : le micro, et le son de n'importe quelle appli (jeu, Discord,
+  Spotify…) capté directement, sans câble virtuel ni réglage dans Windows.
+- **Effets micro** : noise gate, égaliseur 3 bandes, compresseur, limiteur.
+- **Sorties** : le casque, et un mix « stream » envoyé à OBS par VB-Cable.
+- **Interface** : faders, vumètres, boutons muet, choix de qui va où.
+- **Discret** : démarre avec Windows (option), se cache dans la zone de
+  notification, retient tous les réglages.
+
+## Pourquoi c'est sûr avec les anti-triches
+
+mixkik n'installe **aucun pilote**. Il utilise seulement :
+
+- les fonctions audio standard de Windows (WASAPI) ;
+- [VB-Cable](https://vb-audio.com/Cable/), un câble virtuel gratuit et signé
+  par Microsoft, pour passer le son à OBS.
+
+Pas besoin du « mode test » de Windows, donc pas de souci avec Ricochet
+(Call of Duty) ni avec les autres anti-triches.
+
+## Installation
+
+1. **Installer VB-Cable** (à faire une seule fois, ça demande les droits
+   administrateur) : télécharger le pack sur
+   [vb-audio.com/Cable](https://vb-audio.com/Cable/), dézipper, clic droit sur
+   `VBCABLE_Setup_x64.exe` → *Exécuter en tant qu'administrateur* →
+   *Install Driver*, puis redémarrer le PC.
+2. **Récupérer mixkik** : dans l'onglet *Actions* du dépôt GitHub, ouvrir le
+   dernier passage vert et télécharger `mixkik-windows-x64`. Ou le compiler
+   (voir plus bas).
+3. Lancer `mixkik.exe`.
+
+## Brancher OBS
+
+1. Dans OBS, ajouter une source **Capture audio (entrée)** et choisir
+   **CABLE Output (VB-Audio Virtual Cable)**.
+2. Dans *Propriétés audio avancées*, cocher les pistes voulues pour cette
+   source (par exemple pistes 1 et 2 : live et VOD).
+3. Retirer des pistes 1 et 2 les anciennes sources micro, jeu et Discord
+   d'OBS, sinon on les entend en double.
+
+### Spotify et les DMCA
+
+Par défaut, **Spotify n'est pas envoyé au stream** : tout ce qui passe par
+VB-Cable arrive sur les mêmes pistes, VOD comprise. Garde la source Spotify
+d'OBS que tu as déjà, uniquement sur la piste 1 (live). La tranche Spotify
+de mixkik montre quand même son niveau ; un clic sur « Stream » l'envoie au
+stream si tu ne tiens pas à la séparation live / VOD.
+
+## Utilisation
+
+- **Faders** : de -60 à +12 dB. Double-clic sur un fader = retour à 0 dB.
+- **Envoyer vers** : sous chaque entrée, choisis les sorties qui la reçoivent.
+- **Couper** : coupe une entrée ou une sortie, en douceur (pas de clic).
+- **Effets micro** : l'onglet du même nom règle gate, égaliseur, compresseur
+  et limiteur en direct. Le témoin « gate » s'allume quand tu parles.
+- **Réglages** : choix des périphériques, des applis à capter, ajout ou
+  suppression d'entrées et de sorties, lancement avec Windows.
+- **La croix** cache la fenêtre : le mixeur continue de tourner. Pour quitter,
+  clic droit sur l'icône dans la zone de notification → *Quitter*.
+
+### Le jeu
+
+L'entrée « Jeu » capte le premier exécutable lancé parmi une liste. Par défaut :
+`cod.exe`, `Warframe.x64.exe`, `RocketLeague.exe`. Si ton jeu n'est pas
+reconnu, ouvre *Réglages* pendant qu'il tourne : la liste « Applis qui ont du
+son ouvert en ce moment » donne le nom exact à ajouter.
+
+### À savoir sur la capture des applis
+
+mixkik écoute le son des applis **sans le détourner** : elles continuent de
+jouer dans ton casque comme d'habitude. C'est pour ça que, par défaut, les
+applis ne sont envoyées qu'au stream (sinon tu les entendrais en double).
+
+## Réglages
+
+Tout est dans `%APPDATA%\mixkik\config.toml`, un fichier texte lisible.
+L'interface l'écrit toute seule ; un fichier abîmé est mis de côté
+(`config.toml.bak`) et mixkik repart des réglages par défaut.
+
+## Dépannage en ligne de commande
+
+```powershell
+mixkik --list-devices      # périphériques audio
+mixkik --list-apps         # applis qui jouent du son
+mixkik --headless          # le mixeur sans interface, avec les niveaux chaque seconde
+```
+
+Pour vérifier qu'OBS reçoit bien le son, l'outil `tone.exe` joue un bip :
+
+```powershell
+tone.exe "CABLE Input" 10
+```
+
+## Compiler
+
+Il faut [Rust](https://rustup.rs/) (1.95 ou plus récent).
+
+```powershell
+cargo build --release
+```
+
+L'exécutable est dans `target\release\mixkik.exe`.
+
+```powershell
+cargo test --workspace
+```
+
+## Organisation du code
+
+| Dossier          | Rôle |
+|------------------|------|
+| `crates/dsp`     | Effets et rééchantillonnage. Pur calcul, testé, sans allocation. |
+| `crates/config`  | Lecture, validation et sauvegarde des réglages. |
+| `crates/engine`  | Moteur audio WASAPI : un thread par entrée et par sortie. |
+| `crates/app`     | Interface egui, icône de notification, ligne de commande. |
+| `driver`         | Réservé au futur pilote virtuel (optionnel, pas encore commencé). |
+
+### Choix techniques
+
+- **Temps réel strict** : aucune allocation, aucun verrou ni appel système
+  dans les boucles audio. Toute la mémoire est réservée au démarrage.
+- **WASAPI en mode événement**, threads enregistrés auprès du service
+  « Pro Audio » de Windows (MMCSS).
+- **Files sans verrou** (`rtrb`) entre chaque entrée et chaque sortie.
+- **Dérive d'horloge** : le micro USB, le casque et VB-Cable n'ont pas
+  exactement la même horloge. Chaque sortie mesure le remplissage de ses files
+  et ajuste très légèrement la vitesse de lecture (régulateur PI +
+  interpolation cubique). Windows gère déjà les conversions 44,1 / 48 kHz,
+  il ne reste qu'un écart de quelques millièmes : pas besoin d'un
+  rééchantillonneur lourd.
+- **Capture par application** (Windows 10 2004+) : le son de Spotify, Discord
+  ou du jeu est lu directement, sans câble virtuel supplémentaire.
+
+## Licence
+
+[GPL-3.0-or-later](LICENSE). Tu peux utiliser, modifier et redistribuer
+mixkik ; une version modifiée redistribuée doit rester sous la même licence.
